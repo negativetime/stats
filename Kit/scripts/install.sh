@@ -1,14 +1,14 @@
 #!/bin/bash
 set -eu
 
-BUNDLE_ID="eu.exelban.Stats"
+BUNDLE_ID="com.langberg.Stats"
 KEYCHAIN_SERVICE="${BUNDLE_ID}.remote"
 AUTH_HOST="https://oauth.system-stats.com"
 API_HOST="https://api.system-stats.com"
 APP_HOST="https://app.system-stats.com"
 CLIENT_ID="stats"
 REPO="exelban/stats"
-AGENT_LABEL="eu.exelban.Stats"
+AGENT_LABEL="com.langberg.Stats"
 UID_NUM="$(id -u)"
 
 VERSION="latest"

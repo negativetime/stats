@@ -13,6 +13,9 @@ import Cocoa
 import Kit
 import UserNotifications
 
+/// Off in this fork: upstream asks for a donation on a timer.
+private let timedSupportPrompt: Bool = false
+
 extension AppDelegate {
     internal func parseArguments() {
         let args = CommandLine.arguments
@@ -232,6 +235,9 @@ extension AppDelegate {
     }
     
     public func checkIfShouldShowSupportWindow() {
+        // Fork: no timed donation prompt. The Support window still opens when asked for.
+        if !timedSupportPrompt { return }
+
         if !Store.shared.exist(key: "setupProcess") && !Store.shared.exist(key: "runAtLoginInitialized") {
             return
         }

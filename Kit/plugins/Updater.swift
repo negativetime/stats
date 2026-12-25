@@ -44,6 +44,12 @@ internal struct Version {
 }
 
 public class Updater {
+    /// Off in this fork. The updater downloads upstream's release and installs it over the
+    /// running app, which would replace this build with exelban's. Every check stops while
+    /// this is false, and the settings screen hides its update controls. Turn it on only
+    /// once `updater` (Stats/AppDelegate.swift) points at this fork's own releases.
+    public static let enabled: Bool = false
+
     private let github: URL
     private let server: URL
     
@@ -79,6 +85,11 @@ public class Updater {
     }
     
     public func check(force: Bool = false, completion: @escaping (_ result: version_s?, _ error: Error?) -> Void) {
+        guard Updater.enabled else {
+            completion(nil, "updates are off in this build")
+            return
+        }
+
         if !self.isConnectedToNetwork() {
             completion(nil, "No internet connection")
             return
