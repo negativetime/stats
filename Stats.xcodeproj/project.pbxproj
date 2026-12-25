@@ -60,6 +60,10 @@
 		5C4E8BE92B71031A00F148B6 /* Kit.h in Headers */ = {isa = PBXBuildFile; fileRef = 5C4E8BE82B7102A700F148B6 /* Kit.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		5C50DB402FAF4CBE008BACB6 /* preview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C50DB3F2FAF4CBC008BACB6 /* preview.swift */; };
 		5C621D822B4770D6004ED7AF /* process.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C621D812B4770D6004ED7AF /* process.swift */; };
+		F0C0A001000000000000A002 /* ProcessList.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0C0A001000000000000A001 /* ProcessList.swift */; };
+		F0C0A001000000000000B002 /* ProcessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0C0A001000000000000B001 /* ProcessMonitor.swift */; };
+		F0C0A001000000000000C002 /* ProcessesWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0C0A001000000000000C001 /* ProcessesWindow.swift */; };
+		F0C0A001000000000000D002 /* ProcessListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0C0A001000000000000D001 /* ProcessListTests.swift */; };
 		5C645BFF2C591F6600D8342A /* widget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C645BFE2C591F6600D8342A /* widget.swift */; };
 		5C645C002C591FFA00D8342A /* Net.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9A3E17CC247A94AF00449CD1 /* Net.framework */; };
 		5C645C012C591FFA00D8342A /* Net.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 9A3E17CC247A94AF00449CD1 /* Net.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -597,6 +601,10 @@
 		5C4E8BE82B7102A700F148B6 /* Kit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Kit.h; sourceTree = "<group>"; };
 		5C50DB3F2FAF4CBC008BACB6 /* preview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = preview.swift; sourceTree = "<group>"; };
 		5C621D812B4770D6004ED7AF /* process.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = process.swift; sourceTree = "<group>"; };
+		F0C0A001000000000000A001 /* ProcessList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ProcessList.swift; path = processes/ProcessList.swift; sourceTree = "<group>"; };
+		F0C0A001000000000000B001 /* ProcessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ProcessMonitor.swift; path = processes/ProcessMonitor.swift; sourceTree = "<group>"; };
+		F0C0A001000000000000C001 /* ProcessesWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ProcessesWindow.swift; path = processes/ProcessesWindow.swift; sourceTree = "<group>"; };
+		F0C0A001000000000000D001 /* ProcessListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ProcessListTests.swift; path = processes/ProcessListTests.swift; sourceTree = "<group>"; };
 		5C645BFE2C591F6600D8342A /* widget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = widget.swift; sourceTree = "<group>"; };
 		5C667EF72F992C42005A2D56 /* preview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = preview.swift; sourceTree = "<group>"; };
 		5C6F55A62D45694400AB58ED /* notifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = notifications.swift; sourceTree = "<group>"; };
@@ -1117,6 +1125,9 @@
 				9A28481D2666AB3600EC1F6D /* helpers.swift */,
 				9A28481C2666AB3500EC1F6D /* types.swift */,
 				5C621D812B4770D6004ED7AF /* process.swift */,
+				F0C0A001000000000000A001 /* ProcessList.swift */,
+				F0C0A001000000000000B001 /* ProcessMonitor.swift */,
+				F0C0A001000000000000C001 /* ProcessesWindow.swift */,
 			);
 			path = Kit;
 			sourceTree = "<group>";
@@ -1322,6 +1333,7 @@
 				9AAC5E2E280ACC120043D892 /* Info.plist */,
 				9AAC5E40280ACC210043D892 /* RAM.swift */,
 				369463B2B7EA4AF0A895A9B6 /* Kit.swift */,
+				F0C0A001000000000000D001 /* ProcessListTests.swift */,
 				8B3025000000000000000002 /* Bluetooth.swift */,
 				8B3679000000000000000003 /* Disk.swift */,
 			);
@@ -2281,6 +2293,9 @@
 			files = (
 				5C8E001029269C7F0027C75A /* protocol.swift in Sources */,
 				5C621D822B4770D6004ED7AF /* process.swift in Sources */,
+				F0C0A001000000000000A002 /* ProcessList.swift in Sources */,
+				F0C0A001000000000000B002 /* ProcessMonitor.swift in Sources */,
+				F0C0A001000000000000C002 /* ProcessesWindow.swift in Sources */,
 				9AD7F866266F759200E5F863 /* smc.swift in Sources */,
 				9A2847612666AA2700EC1F6D /* PieChart.swift in Sources */,
 				9A2847672666AA2700EC1F6D /* BarChart.swift in Sources */,
@@ -2395,6 +2410,7 @@
 			files = (
 				9AAC5E41280ACC210043D892 /* RAM.swift in Sources */,
 				4A05F9BD83C04F70BFFF7F37 /* Kit.swift in Sources */,
+				F0C0A001000000000000D002 /* ProcessListTests.swift in Sources */,
 				8B3025000000000000000001 /* Bluetooth.swift in Sources */,
 				8B3679000000000000000002 /* Disk.swift in Sources */,
 			);

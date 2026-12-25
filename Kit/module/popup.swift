@@ -477,13 +477,45 @@ internal class HeaderView: NSStackView {
         settings.toolTip = localizedString("Open module")
         settings.focusRingType = .none
         
+        // Fork: a button for the full process list, on the popups that are about processes.
+        // An empty view of the same width sits on the other side, so the title stays centered.
+        var processesWidth: CGFloat = 0
+        var processesButton: NSButton?
+        var processesBalance: NSView?
+        if module != .clock && module != .remote {
+            let processes = NSButtonWithPadding()
+            processes.frame = CGRect(x: 0, y: 0, width: 24, height: self.frame.height)
+            processes.horizontalPadding = processes.frame.height - 24
+            processes.bezelStyle = .regularSquare
+            processes.translatesAutoresizingMaskIntoConstraints = false
+            processes.imageScaling = .scaleNone
+            processes.image = iconFromSymbol(name: "list.bullet", scale: .large)
+            processes.contentTintColor = .lightGray
+            processes.isBordered = false
+            processes.action = #selector(self.openProcesses)
+            processes.target = self
+            processes.toolTip = localizedString("All processes")
+            processes.setAccessibilityLabel(localizedString("All processes"))
+            processes.focusRingType = .none
+
+            let balance = NSView()
+            balance.translatesAutoresizingMaskIntoConstraints = false
+            processesWidth = processes.intrinsicContentSize.width
+            balance.widthAnchor.constraint(equalToConstant: processesWidth).isActive = true
+
+            processesButton = processes
+            processesBalance = balance
+        }
+
         self.addArrangedSubview(activity)
+        if let processesButton { self.addArrangedSubview(processesButton) }
         self.addArrangedSubview(title)
+        if let processesBalance { self.addArrangedSubview(processesBalance) }
         self.addArrangedSubview(settings)
-        
+
         NSLayoutConstraint.activate([
             title.widthAnchor.constraint(
-                equalToConstant: self.frame.width - activity.intrinsicContentSize.width - settings.intrinsicContentSize.width
+                equalToConstant: self.frame.width - activity.intrinsicContentSize.width - settings.intrinsicContentSize.width - processesWidth * 2
             )
         ])
     }
@@ -558,6 +590,11 @@ internal class HeaderView: NSStackView {
         NSWorkspace.shared.open([], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
     }
     
+    @objc func openProcesses() {
+        (self.window as? PopupWindow)?.dismissIfUnlocked()
+        NotificationCenter.default.post(name: .openProcesses, object: nil)
+    }
+
     @objc func openCalendar() {
         guard let app = self.calendar else { return }
         (self.window as? PopupWindow)?.dismissIfUnlocked()

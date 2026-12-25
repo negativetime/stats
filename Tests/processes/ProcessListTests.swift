@@ -1,0 +1,471 @@
+//
+//  ProcessListTests.swift
+//  Tests
+//
+//  The process list's logic. Runs two ways: in the Tests target of Stats.xcodeproj, and by
+//  `swift test` at the repo root, which needs no app.
+//
+//  The fixture rows are real rows of `top -l` from macOS 27.3 with the user name changed.
+//  To run the parser over a whole capture of your own:
+//    STATS_TOP_CORPUS=/path/to/capture.txt swift test --filter Corpus
+//
+
+import XCTest
+import Kit
+
+private let columns = "PID    PPID  USER                  %CPU MEM    #TH    STATE    TIME     COMMAND         "
+
+private func header(_ total: Int) -> [String] {
+    return [
+        "Processes: \(total) total, 4 running, 25 stuck, 1300 sleeping, 7950 threads ",
+        "2026/12/25 13:48:00",
+        "Load Avg: 14.77, 16.19, 14.47 ",
+        "CPU usage: 39.45% user, 23.32% sys, 37.21% idle ",
+        "SharedLibs: 1444M resident, 164M data, 151M linkedit.",
+        "MemRegions: 1133328 total, 21G resident, 359M private, 6099M shared.",
+        "PhysMem: 63G used (9412M wired, 15G compressor), 262M unused.",
+        "VM: 662T vsize, 57G framework vsize, 14503(0) swapins, 93624(0) swapouts.",
+        "Networks: packets: 92899538/106G in, 61178442/57G out.",
+        "Disks: 159713993/3575G read, 110174286/2338G written.",
+        "",
+        columns
+    ]
+}
+
+private let rows = [
+    "26927  2502  josh                  89.2 1366M+ 41/1   running  29:31:41 cpptools        ",
+    "1080   1     josh                  43.1 27M-   9      sleeping 46:31.69 cloudd          ",
+    "0      0     root                  41.5 34M+   945/18 running  06:47:29 kernel_task     ",
+    "680    1     _windowserver         22.1 796M+  25     sleeping 03:56:13 WindowServer    ",
+    "941    1     _mds_stores           18.3 60M-   12     sleeping 93:02.66 mds_stores      ",
+    "78204  1     josh                  11.7 902M+  25     stuck    01:49:15 bun             ",
+    "7041   1     root                  9.0  2080K+ 4      sleeping 01:37.40 sysmond         ",
+    "2564   1486  josh                  7.0  2909M+ 26     sleeping 44:44.88 Code Helper (Ren",
+    "29907  1     josh                  0.4  45M+   13     sleeping 00:01.03 Disk Utility    ",
+    "98259  1     josh                  0.0  8960K  6      sleeping 00:03.20 CommCenter      ",
+    "21384  21103 josh                  0.0  6513K  13     sleeping 00:00.04 Google Chrome He",
+    "1      0     root                  0.0  21M    4      sleeping 12:07.11 launchd         "
+]
+
+private func frames(_ lines: [String]) -> (frames: [TopFrame], parser: TopFrameParser) {
+    var parser = TopFrameParser()
+    var result: [TopFrame] = []
+    for line in lines {
+        if let frame = parser.consume(line: line) { result.append(frame) }
+    }
+    return (result, parser)
+}
+
+final class TopParserTests: XCTestCase {
+    func testReadsEveryColumnOfARealFrame() throws {
+        let lines = header(rows.count) + rows + [""] + header(rows.count) + rows
+        let second = try XCTUnwrap(frames(lines).frames.last)
+
+        XCTAssertEqual(second.index, 1)
+        XCTAssertEqual(second.samples.count, rows.count)
+        XCTAssertEqual(second.unparsed, 0)
+        XCTAssertEqual(second.expected, rows.count)
+
+        let cpptools = second.samples[0]
+        XCTAssertEqual(cpptools, TopSample(pid: 26927, ppid: 2502, user: "josh", cpu: 89.2, memory: 1366 << 20, threads: 41, state: "running", cpuTime: 29 * 3600 + 31 * 60 + 41, command: "cpptools"))
+
+        let kernel = second.samples[2]
+        XCTAssertEqual(kernel.pid, 0)
+        XCTAssertEqual(kernel.user, "root")
+        XCTAssertEqual(kernel.threads, 945)
+        XCTAssertEqual(kernel.cpuTime, 6 * 3600 + 47 * 60 + 29)
+
+        XCTAssertEqual(second.samples[3].user, "_windowserver")
+        XCTAssertEqual(second.samples[3].memory, 796 << 20)
+        XCTAssertEqual(second.samples[4].cpuTime ?? 0, 93 * 60 + 2.66, accuracy: 0.001)
+        XCTAssertEqual(second.samples[6].memory, 2080 << 10)
+        XCTAssertEqual(second.samples[9].memory, 8960 << 10)
+        XCTAssertEqual(second.samples[9].cpuTime ?? 0, 3.2, accuracy: 0.001)
+    }
+
+    func testNameWithSpacesStaysWhole() throws {
+        let second = try XCTUnwrap(frames(header(rows.count) + rows + header(rows.count) + rows).frames.last)
+        XCTAssertEqual(second.samples[7].command, "Code Helper (Ren")
+        XCTAssertEqual(second.samples[8].command, "Disk Utility")
+        XCTAssertEqual(second.samples[10].command, "Google Chrome He")
+    }
+
+    func testFirstFrameHasNoCPU() {
+        let result = frames(header(rows.count) + rows + header(rows.count) + rows).frames
+        XCTAssertEqual(result.count, 2)
+        XCTAssertTrue(result[0].samples.allSatisfy { $0.cpu == nil }, "top's first frame prints 0.0 for everything: it has measured nothing yet")
+        XCTAssertEqual(result[1].samples[0].cpu, 89.2)
+    }
+
+    func testFrameIsHandedBackOnItsLastRow() {
+        var parser = TopFrameParser()
+        var closedAt: Int?
+        let lines = header(rows.count) + rows
+        for (i, line) in lines.enumerated() where parser.consume(line: line) != nil {
+            closedAt = i
+        }
+        XCTAssertEqual(closedAt, lines.count - 1, "the frame must not wait for the next frame's header")
+    }
+
+    func testShortFrameIsClosedByTheNextHeader() {
+        // The header promises 12 rows and only 3 arrive.
+        let lines = header(12) + Array(rows.prefix(3)) + header(rows.count) + rows
+        let result = frames(lines).frames
+        XCTAssertEqual(result.map { $0.samples.count }, [3, rows.count])
+        XCTAssertEqual(result.map { $0.index }, [0, 1])
+    }
+
+    func testFinishHandsBackAnOpenFrame() {
+        var parser = TopFrameParser()
+        (header(12) + Array(rows.prefix(5))).forEach { XCTAssertNil(parser.consume(line: $0)) }
+        XCTAssertEqual(parser.finish()?.samples.count, 5)
+        XCTAssertNil(parser.finish(), "a frame is handed back once")
+    }
+
+    func testUnknownColumnsAreNeverGuessedAt() {
+        var lines = header(2)
+        lines[lines.count - 1] = "PID    COMMAND          %CPU TIME     #TH    MEM   "
+        lines += ["680    WindowServer     22.1 03:56:13 25     796M+ ", "1      launchd          0.0  12:07.11 4      21M   "]
+        let result = frames(lines)
+        XCTAssertTrue(result.parser.formatMismatch)
+        XCTAssertEqual(result.frames.first?.samples.count, 0)
+        XCTAssertEqual(result.frames.first?.unparsed, 2)
+    }
+
+    func testAColumnLineThatMatchesClearsTheMismatch() {
+        var bad = header(1)
+        bad[bad.count - 1] = "PID    COMMAND"
+        let result = frames(bad + ["680    WindowServer"] + header(rows.count) + rows)
+        XCTAssertFalse(result.parser.formatMismatch)
+        XCTAssertEqual(result.frames.last?.samples.count, rows.count)
+    }
+
+    func testBadRowIsCountedNotDropped() {
+        let lines = header(3) + [rows[0], "garbage that is not a row", rows[1]]
+        let frame = frames(lines).frames.first
+        XCTAssertEqual(frame?.samples.map { $0.pid }, [26927, 1080])
+        XCTAssertEqual(frame?.unparsed, 1)
+    }
+
+    func testFieldsTopMayPrintDifferently() {
+        let lines = header(4) + header(4) + [
+            "501*   1     josh                  1.5  12G    3      sleeping 00:00.10 marked pid      ",
+            "502    1     josh                  2.5  0B     1/1    running  00:00.00 no memory       ",
+            "503    1     josh                  N/A  N/A    N/A    zombie   N/A      odd fields      ",
+            "504    1     josh                  0.1  512    2      sleeping 100:00:00 "
+        ]
+        let frame = frames(lines).frames.last
+        XCTAssertEqual(frame?.samples.map { $0.pid }, [501, 502, 503, 504])
+        XCTAssertEqual(frame?.samples[0].memory, 12 << 30)
+        XCTAssertEqual(frame?.samples[1].memory, 0)
+        XCTAssertNil(frame?.samples[2].cpu)
+        XCTAssertNil(frame?.samples[2].memory)
+        XCTAssertNil(frame?.samples[2].threads)
+        XCTAssertNil(frame?.samples[2].cpuTime)
+        XCTAssertEqual(frame?.samples[3].memory, 512)
+        XCTAssertEqual(frame?.samples[3].cpuTime, 360_000)
+        XCTAssertEqual(frame?.samples[3].command, "")
+    }
+}
+
+final class LineSplitterTests: XCTestCase {
+    func testLineCutAcrossChunksArrivesWhole() {
+        var splitter = LineSplitter()
+        XCTAssertEqual(splitter.append(Data("first\nsec".utf8)), ["first"])
+        XCTAssertEqual(splitter.append(Data("ond\nthi".utf8)), ["second"])
+        XCTAssertEqual(splitter.append(Data("rd\n".utf8)), ["third"])
+        XCTAssertEqual(splitter.append(Data()), [])
+    }
+
+    func testCharacterCutAcrossChunksIsNotBroken() {
+        let bytes = Array("café au lait\n".utf8)
+        let cut = bytes.firstIndex(of: 0xC3)! + 1    // between the two bytes of "é"
+        var splitter = LineSplitter()
+        XCTAssertEqual(splitter.append(Data(bytes[..<cut])), [])
+        XCTAssertEqual(splitter.append(Data(bytes[cut...])), ["café au lait"])
+    }
+
+    func testManyLinesInOneChunk() {
+        var splitter = LineSplitter()
+        XCTAssertEqual(splitter.append(Data("a\n\nb\nrest".utf8)), ["a", "", "b"])
+        XCTAssertEqual(splitter.append(Data("\n".utf8)), ["rest"])
+    }
+}
+
+private func native(_ pid: Int, start: Int64 = 1, comm: String = "proc", user: String = "josh", cpuNanos: UInt64? = nil, footprint: UInt64 = 0, threads: Int? = 1) -> NativeProcess {
+    return NativeProcess(
+        identity: ProcessIdentity(pid: pid, startMicros: start),
+        ppid: 1,
+        user: user,
+        comm: comm,
+        name: comm,
+        path: nil,
+        usage: cpuNanos.map { NativeProcess.Usage(footprint: footprint, cpuNanos: $0, threads: threads) }
+    )
+}
+
+private func top(_ samples: TopSample...) -> TopFrame {
+    return TopFrame(index: 1, samples: samples)
+}
+
+private func sample(_ pid: Int, command: String, cpu: Double? = 22.1, memory: UInt64? = 796 << 20) -> TopSample {
+    return TopSample(pid: pid, ppid: 1, user: "root", cpu: cpu, memory: memory, threads: 25, state: "sleeping", cpuTime: 100, command: command)
+}
+
+final class ProcessMergerTests: XCTestCase {
+    func testCPUIsTheShareOfOneCoreUsedSinceTheLastSample() {
+        var merger = ProcessMerger()
+        let first = merger.merge([native(10, cpuNanos: 1_000_000_000)], at: 100, top: nil)
+        XCTAssertNil(first[0].cpu, "one sample is not a rate")
+
+        let second = merger.merge([native(10, cpuNanos: 2_000_000_000, footprint: 5 << 20, threads: 7)], at: 102, top: nil)
+        XCTAssertEqual(second[0].cpu ?? -1, 50, accuracy: 0.0001, "1 s of CPU in 2 s of clock is half a core")
+        XCTAssertEqual(second[0].memory, 5 << 20)
+        XCTAssertTrue(second[0].memoryIsExact)
+        XCTAssertEqual(second[0].threads, 7)
+        XCTAssertEqual(second[0].cpuTime, 2)
+    }
+
+    func testEightBusyThreadsReadEightHundredPercent() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, cpuNanos: 0)], at: 0, top: nil)
+        let entries = merger.merge([native(10, cpuNanos: 16_000_000_000)], at: 2, top: nil)
+        XCTAssertEqual(entries[0].cpu ?? -1, 800, accuracy: 0.0001)
+    }
+
+    func testANewProcessOnAnOldPidDoesNotInheritItsCounter() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, start: 1, cpuNanos: 9_000_000_000)], at: 100, top: nil)
+        // Same pid, later start time: a different process, with a small counter of its own.
+        let entries = merger.merge([native(10, start: 2, cpuNanos: 9_500_000_000)], at: 102, top: nil)
+        XCTAssertNil(entries[0].cpu)
+    }
+
+    func testCounterThatWentBackwardsGivesNoRate() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, cpuNanos: 5_000_000_000)], at: 100, top: nil)
+        XCTAssertNil(merger.merge([native(10, cpuNanos: 4_000_000_000)], at: 102, top: nil)[0].cpu)
+    }
+
+    func testAProcessThatLeftAndCameBackStartsOver() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, cpuNanos: 1_000_000_000)], at: 100, top: nil)
+        _ = merger.merge([], at: 102, top: nil)
+        let entries = merger.merge([native(10, cpuNanos: 3_000_000_000)], at: 104, top: nil)
+        XCTAssertNil(entries[0].cpu, "its old counter was measured over a gap it was not seen in")
+    }
+
+    func testTopFillsInAProcessThisUserMayNotRead() {
+        var merger = ProcessMerger()
+        let entries = merger.merge([native(680, comm: "WindowServer", user: "_windowserver")], at: 100, top: top(sample(680, command: "WindowServer")))
+        XCTAssertEqual(entries[0].cpu, 22.1)
+        XCTAssertEqual(entries[0].memory, 796 << 20)
+        XCTAssertFalse(entries[0].memoryIsExact, "top rounds, and the row must say so")
+        XCTAssertEqual(entries[0].threads, 25)
+        XCTAssertEqual(entries[0].cpuTime, 100)
+    }
+
+    func testTopNeverOverridesAnExactReading() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, comm: "bun", cpuNanos: 0)], at: 0, top: nil)
+        let entries = merger.merge([native(10, comm: "bun", cpuNanos: 1_000_000_000, footprint: 123)], at: 1, top: top(sample(10, command: "bun", cpu: 7, memory: 999)))
+        XCTAssertEqual(entries[0].cpu ?? -1, 100, accuracy: 0.0001)
+        XCTAssertEqual(entries[0].memory, 123)
+    }
+
+    func testTopRowForAnotherProcessOnTheSamePidIsIgnored() {
+        var merger = ProcessMerger()
+        let entries = merger.merge([native(680, comm: "sshd", user: "root")], at: 100, top: top(sample(680, command: "WindowServer")))
+        XCTAssertNil(entries[0].cpu)
+        XCTAssertNil(entries[0].memory)
+    }
+
+    func testNamesCutAtSixteenCharactersStillMatch() {
+        var merger = ProcessMerger()
+        let entries = merger.merge([native(5, comm: "com.apple.WebKit", user: "root")], at: 100, top: top(sample(5, command: "com.apple.WebKit")))
+        XCTAssertEqual(entries[0].cpu, 22.1)
+
+        let shorter = merger.merge([native(6, comm: "Code Helper (Renderer)", user: "root")], at: 102, top: top(sample(6, command: "Code Helper (Ren")))
+        XCTAssertEqual(shorter[0].cpu, 22.1)
+    }
+
+    func testWithNoTopFrameAnUnreadableProcessHasNoFigures() {
+        var merger = ProcessMerger()
+        let entries = merger.merge([native(680, comm: "WindowServer", user: "_windowserver")], at: 100, top: nil)
+        XCTAssertEqual(entries.count, 1, "it is still listed")
+        XCTAssertNil(entries[0].cpu)
+        XCTAssertNil(entries[0].memory)
+        XCTAssertNil(entries[0].threads)
+        XCTAssertNil(entries[0].cpuTime)
+    }
+}
+
+private func entry(_ pid: Int, _ name: String, user: String = "josh", cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil) -> ProcessEntry {
+    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: 1, user: user, name: name, path: path, cpu: cpu, memory: memory, memoryIsExact: true, threads: nil, cpuTime: nil)
+}
+
+final class ProcessTableTests: XCTestCase {
+    private let list = [
+        entry(30, "Finder", cpu: 1.5, memory: 400),
+        entry(10, "kernel_task", user: "root", cpu: nil, memory: nil),
+        entry(20, "bun", cpu: 80, memory: 900),
+        entry(40, "WindowServer", user: "_windowserver", cpu: 22, memory: 100),
+        entry(50, "Café Helper", cpu: 1.5, memory: 300, path: "/Applications/Café.app/Contents/MacOS/Café Helper")
+    ]
+
+    private func pids(_ search: String = "", by column: ProcessColumn, ascending: Bool) -> [Int] {
+        return ProcessTable.arrange(self.list, search: search, by: column, ascending: ascending).map { $0.pid }
+    }
+
+    func testSortsByCPUWithTheBusiestFirst() {
+        XCTAssertEqual(self.pids(by: .cpu, ascending: false), [20, 40, 30, 50, 10])
+    }
+
+    func testARowWithNoValueGoesLastBothWays() {
+        XCTAssertEqual(self.pids(by: .cpu, ascending: true).last, 10)
+        XCTAssertEqual(self.pids(by: .cpu, ascending: false).last, 10)
+        XCTAssertEqual(self.pids(by: .memory, ascending: true), [40, 50, 30, 20, 10])
+    }
+
+    func testEqualRowsKeepPidOrderBothWays() {
+        // 30 and 50 both use 1.5: their order must not flip with the sort direction.
+        let down = self.pids(by: .cpu, ascending: false)
+        let up = self.pids(by: .cpu, ascending: true)
+        XCTAssertLessThan(down.firstIndex(of: 30)!, down.firstIndex(of: 50)!)
+        XCTAssertLessThan(up.firstIndex(of: 30)!, up.firstIndex(of: 50)!)
+    }
+
+    func testSortsByNameIgnoringCase() {
+        XCTAssertEqual(self.pids(by: .name, ascending: true), [20, 50, 30, 10, 40])
+        XCTAssertEqual(self.pids(by: .name, ascending: false), [40, 10, 30, 50, 20])
+    }
+
+    func testSortsByPidAsANumber() {
+        let mixed = [entry(100, "a"), entry(9, "b"), entry(20, "c")]
+        XCTAssertEqual(ProcessTable.arrange(mixed, search: "", by: .pid, ascending: true).map { $0.pid }, [9, 20, 100])
+    }
+
+    func testSearchMatchesNameWithoutCaseOrAccents() {
+        XCTAssertEqual(self.pids("WINDOW", by: .pid, ascending: true), [40])
+        XCTAssertEqual(self.pids("cafe", by: .pid, ascending: true), [50])
+    }
+
+    func testSearchMatchesUser() {
+        XCTAssertEqual(self.pids("root", by: .pid, ascending: true), [10])
+    }
+
+    func testEveryWordMustMatch() {
+        XCTAssertEqual(self.pids("josh helper", by: .pid, ascending: true), [50])
+        XCTAssertEqual(self.pids("josh nothing", by: .pid, ascending: true), [])
+    }
+
+    func testDigitsMatchThePidFromItsStart() {
+        XCTAssertEqual(self.pids("4", by: .pid, ascending: true), [40])
+        XCTAssertEqual(self.pids("0", by: .pid, ascending: true), [], "10, 20 and 30 end in 0 but do not start with it")
+    }
+
+    func testPathIsSearchedOnlyWithASlash() {
+        XCTAssertEqual(self.pids("Applications", by: .pid, ascending: true), [], "a plain word would match every app on the Mac")
+        XCTAssertEqual(self.pids("/Applications", by: .pid, ascending: true), [50])
+    }
+
+    func testBlankSearchShowsEverything() {
+        XCTAssertEqual(self.pids("   ", by: .pid, ascending: true), [10, 20, 30, 40, 50])
+    }
+}
+
+final class ProcessFormatTests: XCTestCase {
+    func testCPU() {
+        XCTAssertEqual(ProcessFormat.cpu(89.24), "89.2")
+        XCTAssertEqual(ProcessFormat.cpu(0), "0.0")
+        XCTAssertEqual(ProcessFormat.cpu(800), "800.0")
+        XCTAssertEqual(ProcessFormat.cpu(nil), "–")
+        XCTAssertEqual(ProcessFormat.cpu(.nan), "–")
+    }
+
+    func testExactMemoryGetsDecimals() {
+        XCTAssertEqual(ProcessFormat.memory(512, exact: true), "512 B")
+        XCTAssertEqual(ProcessFormat.memory(960 << 10, exact: true), "960 KB")
+        XCTAssertEqual(ProcessFormat.memory(1 << 20, exact: true), "1.0 MB")
+        XCTAssertEqual(ProcessFormat.memory(UInt64(128.4 * 1_048_576), exact: true), "128.4 MB")
+        XCTAssertEqual(ProcessFormat.memory(UInt64(8.133 * 1_073_741_824), exact: true), "8.13 GB")
+        XCTAssertEqual(ProcessFormat.memory(nil, exact: true), "–")
+    }
+
+    func testMemoryFromTopKeepsTopsPrecision() {
+        XCTAssertEqual(ProcessFormat.memory(2080 << 10, exact: false), "2080 KB")
+        XCTAssertEqual(ProcessFormat.memory(796 << 20, exact: false), "796 MB")
+        XCTAssertEqual(ProcessFormat.memory(5932 << 20, exact: false), "5932 MB")
+        XCTAssertEqual(ProcessFormat.memory(12 << 30, exact: false), "12 GB", "top printed 12G: showing 12.00 GB would claim digits it never had")
+        XCTAssertEqual(ProcessFormat.memory(0, exact: false), "0 B")
+    }
+
+    func testCPUTime() {
+        XCTAssertEqual(ProcessFormat.cpuTime(3.2), "0:03.20")
+        XCTAssertEqual(ProcessFormat.cpuTime(93 * 60 + 2.66), "1:33:02")
+        XCTAssertEqual(ProcessFormat.cpuTime(59 * 60 + 59.99), "59:59.99")
+        XCTAssertEqual(ProcessFormat.cpuTime(106_301), "29:31:41")
+        XCTAssertEqual(ProcessFormat.cpuTime(nil), "–")
+        XCTAssertEqual(ProcessFormat.cpuTime(-1), "–")
+    }
+}
+
+final class ProcessNamingTests: XCTestCase {
+    func testHelperGetsTheOuterApp() {
+        XCTAssertEqual(
+            ProcessNaming.appBundlePath(forExecutable: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)"),
+            "/Applications/Visual Studio Code.app"
+        )
+        XCTAssertEqual(ProcessNaming.appBundlePath(forExecutable: "/System/Applications/Utilities/Disk Utility.app/Contents/MacOS/Disk Utility"), "/System/Applications/Utilities/Disk Utility.app")
+    }
+
+    func testPlainProgramHasNoApp() {
+        XCTAssertNil(ProcessNaming.appBundlePath(forExecutable: "/usr/libexec/sysmond"))
+        XCTAssertNil(ProcessNaming.appBundlePath(forExecutable: "/Users/josh/my.apparatus/tool"))
+    }
+
+    func testNameOrder() {
+        XCTAssertEqual(ProcessNaming.displayName(appName: "Visual Studio Code", path: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron", comm: "Electron"), "Visual Studio Code")
+        XCTAssertEqual(ProcessNaming.displayName(appName: nil, path: "/usr/libexec/SetStoreUpdateService", comm: "SetStoreUpdateSe"), "SetStoreUpdateService", "the file name is whole, the kernel's name is cut at 16")
+        XCTAssertEqual(ProcessNaming.displayName(appName: "", path: nil, comm: "kernel_task"), "kernel_task")
+        XCTAssertEqual(ProcessNaming.displayName(appName: nil, path: "", comm: ""), "?")
+    }
+}
+
+final class CorpusTests: XCTestCase {
+    /// Every row of a real capture must be read, and every frame must hold as many rows as
+    /// its header says. Skipped unless STATS_TOP_CORPUS names a capture.
+    func testEveryRowOfARealCaptureIsRead() throws {
+        guard let path = ProcessInfo.processInfo.environment["STATS_TOP_CORPUS"] else {
+            throw XCTSkip("set STATS_TOP_CORPUS to a file holding the output of: top -l 3 -stats \(TopFrameParser.stats)")
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+
+        var splitter = LineSplitter()
+        var parser = TopFrameParser()
+        var result: [TopFrame] = []
+        // Feed it in awkward chunks, as a pipe would.
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + 4099, data.count)
+            for line in splitter.append(data.subdata(in: offset..<end)) {
+                if let frame = parser.consume(line: line) { result.append(frame) }
+            }
+            offset = end
+        }
+        if let frame = parser.finish() { result.append(frame) }
+
+        XCTAssertFalse(parser.formatMismatch)
+        XCTAssertGreaterThanOrEqual(result.count, 2, "a capture needs two frames or more")
+        for frame in result {
+            XCTAssertEqual(frame.unparsed, 0, "frame \(frame.index)")
+            XCTAssertEqual(frame.samples.count, frame.expected, "frame \(frame.index): rows against the header's total")
+            XCTAssertGreaterThan(frame.samples.count, 50)
+            XCTAssertTrue(frame.samples.contains { $0.pid == 1 && $0.command == "launchd" })
+            XCTAssertTrue(frame.samples.allSatisfy { $0.memory != nil && $0.threads != nil && $0.cpuTime != nil })
+            XCTAssertEqual(frame.samples.allSatisfy { $0.cpu == nil }, frame.index == 0)
+            XCTAssertEqual(Set(frame.samples.map { $0.pid }).count, frame.samples.count, "a pid appears once per frame")
+        }
+        print("corpus: \(result.count) frames, \(result.map { $0.samples.count }) rows")
+    }
+}

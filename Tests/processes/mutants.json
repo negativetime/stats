@@ -1,0 +1,92 @@
+[
+  {
+    "name": "first frame keeps top's 0.0 as a CPU reading",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "cpu: firstFrame ? nil : Double(parts[3]),",
+    "new": "cpu: Double(parts[3]),"
+  },
+  {
+    "name": "frame waits one row too long to close",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "self.samples.count + self.unparsed >= expected {",
+    "new": "self.samples.count + self.unparsed > expected {"
+  },
+  {
+    "name": "megabytes read as kilobytes",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "case \"M\": shift = 20",
+    "new": "case \"M\": shift = 10"
+  },
+  {
+    "name": "unknown columns are read anyway",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "self.formatMismatch = columns != TopFrameParser.columns",
+    "new": "self.formatMismatch = false"
+  },
+  {
+    "name": "partial line thrown away between chunks",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "self.buffer.removeSubrange(self.buffer.startIndex..<start)",
+    "new": "self.buffer.removeAll()"
+  },
+  {
+    "name": "CPU rate is a fraction, not a percent",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "(interval * 1_000_000_000) * 100",
+    "new": "(interval * 1_000_000_000) * 1"
+  },
+  {
+    "name": "counters of exited processes are kept",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "self.previous = counters",
+    "new": "self.previous.merge(counters) { _, new in new }"
+  },
+  {
+    "name": "native reading not marked exact",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "exact = true",
+    "new": "exact = false"
+  },
+  {
+    "name": "top's row is trusted whatever its name",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "return comm.hasPrefix(command) || command.hasPrefix(comm)",
+    "new": "return true"
+  },
+  {
+    "name": "a row with no value sorts first",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "case (nil, _): return .second",
+    "new": "case (nil, _): return .first"
+  },
+  {
+    "name": "equal rows flip with the sort direction",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "if result == .orderedSame { return a.pid < b.pid }",
+    "new": "if result == .orderedSame { return ascending ? a.pid < b.pid : a.pid > b.pid }"
+  },
+  {
+    "name": "digits match a pid anywhere",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "String(entry.pid).hasPrefix(token) { return true }",
+    "new": "String(entry.pid).contains(token) { return true }"
+  },
+  {
+    "name": "path is searched by any word",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "if token.contains(\"/\"), let path = entry.path,",
+    "new": "if let path = entry.path,"
+  },
+  {
+    "name": "top's rounded memory gets decimals",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "        if !exact {\n            if bytes < 1024 { return \"\\(bytes) B\" }",
+    "new": "        if false {\n            if bytes < 1024 { return \"\\(bytes) B\" }"
+  },
+  {
+    "name": "helper gets its own inner app",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "guard let range = path.range(of: \".app/\") else { return nil }",
+    "new": "guard let range = path.range(of: \".app/\", options: .backwards) else { return nil }"
+  }
+]

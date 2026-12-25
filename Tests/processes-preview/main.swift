@@ -1,0 +1,313 @@
+//
+//  ProcessesPreview
+//
+//  Runs the process list against the real system, from a terminal, with no app:
+//    swift run ProcessesPreview sample [seconds]   what the list would show, checked against ps
+//    swift run ProcessesPreview lifecycle          start, stop, a killed top, the quit guard
+//    swift run ProcessesPreview render <folder>    draws the window to PNG files, off screen
+//  Exits 1 when a check fails.
+//
+
+import AppKit
+import Kit
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+
+var failures = 0
+
+func check(_ ok: Bool, _ what: String) {
+    print(ok ? "PASS  \(what)" : "FAIL  \(what)")
+    if !ok { failures += 1 }
+}
+
+/// Runs the main run loop, which is what delivers the monitor's updates.
+func spin(_ seconds: TimeInterval, until done: () -> Bool = { false }) {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end && !done() {
+        if !RunLoop.main.run(mode: .default, before: min(end, Date().addingTimeInterval(0.05))) {
+            usleep(10_000)
+        }
+    }
+}
+
+func output(_ path: String, _ arguments: [String]) -> String {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    do { try process.run() } catch { return "" }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return String(decoding: data, as: UTF8.self)
+}
+
+func spawn(_ path: String, _ arguments: [String]) -> Process {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    try? process.run()
+    return process
+}
+
+/// The pids of this program's children named `top`.
+func topChildren() -> [Int32] {
+    return output("/usr/bin/pgrep", ["-P", "\(getpid())", "-x", "top"]).split(separator: "\n").compactMap { Int32($0) }
+}
+
+func line(_ entry: ProcessEntry) -> String {
+    let name = entry.name.count > 28 ? String(entry.name.prefix(27)) + "…" : entry.name
+    return String(
+        format: "  %6d  %@  %@  cpu %7@  mem %10@%@  th %5@  time %10@",
+        entry.pid,
+        name.padding(toLength: 28, withPad: " ", startingAt: 0),
+        entry.user.padding(toLength: 16, withPad: " ", startingAt: 0),
+        ProcessFormat.cpu(entry.cpu),
+        ProcessFormat.memory(entry.memory, exact: entry.memoryIsExact),
+        entry.memory != nil && !entry.memoryIsExact ? "~" : " ",
+        entry.threads.map { "\($0)" } ?? "–",
+        ProcessFormat.cpuTime(entry.cpuTime)
+    )
+}
+
+// MARK: - sample
+
+func sample(seconds: TimeInterval) {
+    // One child that spins a full core and one that sleeps: the list must say 100 and 0.
+    let busy = spawn("/usr/bin/yes", [])
+    let idle = spawn("/bin/sleep", ["600"])
+    defer {
+        busy.terminate()
+        idle.terminate()
+    }
+
+    let monitor = ProcessMonitor()
+    let started = Date()
+    var updates = 0
+    var latest: [ProcessEntry] = []
+    var busyReadings: [Double] = []
+    var firstUpdate: TimeInterval?
+    var firstFromTop: TimeInterval?
+
+    monitor.onUpdate = { entries in
+        updates += 1
+        latest = entries
+        let elapsed = Date().timeIntervalSince(started)
+        if firstUpdate == nil { firstUpdate = elapsed }
+        let exact = entries.filter { $0.memoryIsExact }.count
+        let fromTop = entries.filter { $0.memory != nil && !$0.memoryIsExact }.count
+        if fromTop > 0 && firstFromTop == nil { firstFromTop = elapsed }
+        let withCPU = entries.filter { $0.cpu != nil }.count
+        print(String(format: "%5.1fs  %d processes: %d exact, %d from top, %d with no figures, %d with a CPU rate", elapsed, entries.count, exact, fromTop, entries.count - exact - fromTop, withCPU))
+        if let cpu = entries.first(where: { $0.pid == Int(busy.processIdentifier) })?.cpu {
+            busyReadings.append(cpu)
+        }
+    }
+    monitor.start()
+    spin(seconds)
+
+    // Compare with ps at the same moment, before stopping.
+    let ps = Set(output("/bin/ps", ["-Ao", "pid="]).split(separator: "\n").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+    spin(0.3)
+    monitor.stop()
+
+    let mine = Set(latest.map { $0.pid })
+    let onlyPs = ps.subtracting(mine)
+    let onlyMine = mine.subtracting(ps)
+    print("\nps lists \(ps.count), the list has \(mine.count): \(onlyPs.count) only in ps, \(onlyMine.count) only in the list")
+
+    print("\nBusiest:")
+    ProcessTable.arrange(latest, search: "", by: .cpu, ascending: false).prefix(10).forEach { print(line($0)) }
+    print("\nLargest:")
+    ProcessTable.arrange(latest, search: "", by: .memory, ascending: false).prefix(6).forEach { print(line($0)) }
+    print("\nOther users', busiest (a ~ marks a figure top rounded):")
+    ProcessTable.arrange(latest.filter { !$0.memoryIsExact }, search: "", by: .cpu, ascending: false).prefix(6).forEach { print(line($0)) }
+
+    print("")
+    check(updates >= 2, "updates arrived (\(updates))")
+    check((firstUpdate ?? 99) < 1, String(format: "first rows within a second (%.2f s)", firstUpdate ?? -1))
+    check(latest.count > 50, "the list is populated (\(latest.count))")
+    check(Set(latest.map { $0.identity }).count == latest.count, "no process is listed twice")
+    check(latest.contains { $0.pid == 1 && $0.name == "launchd" }, "launchd is listed")
+    check(latest.contains { $0.pid == 0 }, "kernel_task (pid 0) is listed")
+    // Processes start and exit between the two listings: allow a few, not a mismatch.
+    check(onlyPs.count <= max(15, ps.count / 50) && onlyMine.count <= max(15, ps.count / 50), "the list agrees with ps")
+    check(latest.allSatisfy { !$0.name.isEmpty && !$0.user.isEmpty }, "every row has a name and a user")
+
+    let settled = busyReadings.dropFirst()
+    let mean = settled.isEmpty ? -1 : settled.reduce(0, +) / Double(settled.count)
+    // On a Mac with more runnable threads than cores a spinning process gets less than a
+    // whole core, so only the upper bound is tight.
+    check(mean > 40 && mean < 104, String(format: "a process spinning one core reads near 100%% (mean %.1f over %d samples)", mean, settled.count))
+    let idleCPU = latest.first(where: { $0.pid == Int(idle.processIdentifier) })?.cpu
+    check(idleCPU != nil && idleCPU! < 1, "a sleeping process reads 0 (\(ProcessFormat.cpu(idleCPU)))")
+
+    if let entry = latest.first(where: { $0.pid == Int(getpid()) }) {
+        check(entry.memoryIsExact && (entry.memory ?? 0) > 1 << 20, "this program's own memory is exact (\(ProcessFormat.memory(entry.memory, exact: true)))")
+    } else {
+        check(false, "this program is in its own list")
+    }
+
+    if let firstFromTop {
+        print(String(format: "NOTE  top's first figures arrived after %.1f s", firstFromTop))
+        let others = latest.filter { !$0.memoryIsExact }
+        let filled = others.filter { $0.memory != nil }.count
+        check(Double(filled) >= Double(others.count) * 0.9, "top filled in other users' processes (\(filled) of \(others.count))")
+        check(latest.first(where: { $0.pid == 0 })?.memory != nil, "kernel_task has figures")
+    } else {
+        print("NOTE  top gave no frame in \(Int(seconds)) s: other users' rows have no figures yet. Run longer to check them.")
+    }
+}
+
+// MARK: - lifecycle
+
+func lifecycle() {
+    let monitor = ProcessMonitor()
+    var updates = 0
+    var latest: [ProcessEntry] = []
+    monitor.onUpdate = { entries in
+        updates += 1
+        latest = entries
+    }
+
+    monitor.start()
+    spin(3, until: { monitor.topProcessIdentifier != nil && updates > 0 })
+    let first = monitor.topProcessIdentifier
+    check(first != nil && topChildren() == [first!], "start runs one top")
+
+    monitor.start()
+    monitor.start()
+    spin(0.5)
+    check(topChildren().count == 1, "starting again does not run a second top")
+
+    monitor.stop()
+    let before = updates
+    spin(3, until: { topChildren().isEmpty })
+    check(topChildren().isEmpty, "stop ends top")
+    spin(2.5)
+    check(updates == before, "no update arrives after stop (\(updates - before))")
+    check(!monitor.isRunning, "the monitor says it is stopped")
+
+    monitor.start()
+    spin(3, until: { monitor.topProcessIdentifier != nil })
+    let second = monitor.topProcessIdentifier
+    check(second != nil && second != first, "start after stop runs a new top")
+
+    // top dies behind the monitor's back.
+    if let second { kill(second, SIGKILL) }
+    spin(6, until: { (monitor.topProcessIdentifier ?? second) != second })
+    let third = monitor.topProcessIdentifier
+    check(third != nil && third != second, "a killed top is started again")
+    check(topChildren().count == 1, "and only one is running")
+
+    let resumed = updates
+    spin(2.5)
+    check(updates > resumed, "rows kept arriving while top was down")
+
+    // The quit guard, on a child of our own.
+    let victim = spawn("/bin/sleep", ["600"])
+    let pid = Int(victim.processIdentifier)
+    spin(5, until: { latest.contains { $0.pid == pid } })
+    if let entry = latest.first(where: { $0.pid == pid }) {
+        let stale = ProcessIdentity(pid: pid, startMicros: entry.identity.startMicros - 1_000_000)
+        check(ProcessSignal.quit(stale, force: true) == .changed, "a pid whose start time does not match is not signalled")
+        spin(0.3)
+        check(victim.isRunning, "and the process on that pid is still running")
+
+        check(ProcessSignal.quit(entry.identity, force: false) == .sent, "the right process is asked to quit")
+        spin(3, until: { !victim.isRunning })
+        check(!victim.isRunning, "and it quits")
+        check(ProcessSignal.quit(entry.identity, force: true) == .gone, "quitting it again reports that it is gone")
+    } else {
+        check(false, "a new child shows up in the list")
+        victim.terminate()
+    }
+    check(ProcessSignal.quit(ProcessIdentity(pid: 1, startMicros: 0), force: true) == .refused, "launchd is never signalled")
+    check(ProcessSignal.quit(ProcessIdentity(pid: 0, startMicros: 0), force: true) == .refused, "kernel_task is never signalled")
+
+    monitor.stop()
+    spin(3, until: { topChildren().isEmpty })
+    check(topChildren().isEmpty, "the last stop leaves no top behind")
+}
+
+// MARK: - render
+
+func write(_ window: NSWindow, _ url: URL) {
+    // The frame around the content view, so the picture has the window's own background
+    // and title bar, as on screen.
+    guard let view = window.contentView?.superview ?? window.contentView else { return check(false, "the window has a content view") }
+    view.layoutSubtreeIfNeeded()
+    window.displayIfNeeded()
+    guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return check(false, "a bitmap for \(url.lastPathComponent)") }
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    guard let png = bitmap.representation(using: .png, properties: [:]) else { return check(false, "PNG data for \(url.lastPathComponent)") }
+    do {
+        try png.write(to: url)
+        print("wrote \(url.path)")
+    } catch {
+        check(false, "writing \(url.path): \(error.localizedDescription)")
+    }
+}
+
+func render(folder: String, wait: TimeInterval) {
+    let directory = URL(fileURLWithPath: folder, isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+    // Real rows. Wait for top's figures too, so the picture shows both kinds of row.
+    let sampler = ProcessMonitor()
+    var latest: [ProcessEntry] = []
+    sampler.onUpdate = { latest = $0 }
+    sampler.start()
+    spin(wait, until: { latest.contains { $0.memory != nil && !$0.memoryIsExact } && latest.contains { $0.cpu != nil } })
+    spin(2.2)
+    sampler.stop()
+    check(latest.count > 50, "sampled \(latest.count) processes")
+
+    // The window is never put on screen: its own monitor is never started.
+    let window = ProcessesWindow(monitor: ProcessMonitor())
+    window.appearance = NSAppearance(named: .aqua)
+    window.list.show(latest)
+    write(window, directory.appendingPathComponent("processes-light.png"))
+
+    if let busiest = ProcessTable.arrange(latest, search: "", by: .cpu, ascending: false).dropFirst(2).first {
+        window.list.select(pid: busiest.pid)
+    }
+    window.appearance = NSAppearance(named: .darkAqua)
+    write(window, directory.appendingPathComponent("processes-dark-selected.png"))
+
+    window.appearance = NSAppearance(named: .aqua)
+    window.list.setSearch("root")
+    write(window, directory.appendingPathComponent("processes-search-root.png"))
+
+    window.list.setSearch("no process has this name")
+    write(window, directory.appendingPathComponent("processes-search-empty.png"))
+
+    window.list.clear()
+    write(window, directory.appendingPathComponent("processes-loading.png"))
+}
+
+// MARK: -
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+switch arguments.first {
+case "sample":
+    sample(seconds: arguments.dropFirst().first.flatMap { Double($0) } ?? 8)
+case "lifecycle":
+    lifecycle()
+case "render":
+    guard arguments.count >= 2 else {
+        print("render needs a folder")
+        exit(2)
+    }
+    render(folder: arguments[1], wait: arguments.dropFirst(2).first.flatMap { Double($0) } ?? 25)
+default:
+    print("usage: ProcessesPreview sample [seconds] | lifecycle | render <folder> [seconds to wait for top]")
+    exit(2)
+}
+
+print(failures == 0 ? "\nall checks passed" : "\n\(failures) check(s) FAILED")
+exit(failures == 0 ? 0 : 1)

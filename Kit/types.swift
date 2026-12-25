@@ -320,6 +320,8 @@ public extension Notification.Name {
     static let remoteAuthenticated = Notification.Name("remoteAuthenticated")
     static let remoteUpdate = Notification.Name("remoteUpdate")
     static let openWindow = Notification.Name("openWindow")
+    /// Fork: asks the app to show the full process list (Kit/processes).
+    static let openProcesses = Notification.Name("openProcesses")
 }
 
 public var isARM: Bool {

@@ -42,7 +42,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     internal var updateWindow: UpdateWindow?
     internal var setupWindow: SetupWindow?
     internal var supportWindow: SupportWindow?
-    
+    internal var processesWindow: ProcessesWindow?
+
     internal var menuBarItem: NSStatusItem? = nil
     internal var combinedView: CombinedView = CombinedView()
     internal var modulesMounted: Bool = false
@@ -91,7 +92,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteAuthenticated), name: .remoteAuthenticated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteUpdate), name: .remoteUpdate, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handlePopupVisibility), name: .popupVisibilityChanged, object: nil)
-        
+        NotificationCenter.default.addObserver(self, selector: #selector(self.handleOpenProcesses), name: .openProcesses, object: nil)
+
         info("Stats started in \((startingPoint.timeIntervalSinceNow * -1).rounded(toPlaces: 4)) seconds")
         self.startTS = Date()
     }
@@ -170,6 +172,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         self.ensureSettingsWindow().setIsVisible(true)
     }
     
+    @objc private func handleOpenProcesses() {
+        DispatchQueue.main.async {
+            self.ensureProcessesWindow().open()
+        }
+    }
+
+    /// Fork: the full process list. The window is let go when it closes, which also ends
+    /// its sampling: nothing is measured while no list is open.
+    internal func ensureProcessesWindow() -> ProcessesWindow {
+        if let w = self.processesWindow { return w }
+        let w = ProcessesWindow()
+        w.onClose = { [weak self] in self?.processesWindow = nil }
+        self.processesWindow = w
+        return w
+    }
+
     internal func ensureSettingsWindow() -> SettingsWindow {
         if let w = self.settingsWindow { return w }
         let w = SettingsWindow()
