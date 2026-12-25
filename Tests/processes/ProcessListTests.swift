@@ -56,7 +56,17 @@ private func frames(_ lines: [String]) -> (frames: [TopFrame], parser: TopFrameP
     return (result, parser)
 }
 
-final class TopParserTests: XCTestCase {
+/// A test stops at its first failed check. Several tests read `samples[3]` right after
+/// checking the count: with a rule broken on purpose (Tests/processes/mutants.json) the count
+/// is wrong, and carrying on would crash the whole run where it should report one failure.
+class StopAtFirstFailure: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        self.continueAfterFailure = false
+    }
+}
+
+final class TopParserTests: StopAtFirstFailure {
     func testReadsEveryColumnOfARealFrame() throws {
         let lines = header(rows.count) + rows + [""] + header(rows.count) + rows
         let second = try XCTUnwrap(frames(lines).frames.last)
@@ -85,6 +95,7 @@ final class TopParserTests: XCTestCase {
 
     func testNameWithSpacesStaysWhole() throws {
         let second = try XCTUnwrap(frames(header(rows.count) + rows + header(rows.count) + rows).frames.last)
+        XCTAssertEqual(second.samples.count, rows.count)
         XCTAssertEqual(second.samples[7].command, "Code Helper (Ren")
         XCTAssertEqual(second.samples[8].command, "Disk Utility")
         XCTAssertEqual(second.samples[10].command, "Google Chrome He")
@@ -94,7 +105,7 @@ final class TopParserTests: XCTestCase {
         let result = frames(header(rows.count) + rows + header(rows.count) + rows).frames
         XCTAssertEqual(result.count, 2)
         XCTAssertTrue(result[0].samples.allSatisfy { $0.cpu == nil }, "top's first frame prints 0.0 for everything: it has measured nothing yet")
-        XCTAssertEqual(result[1].samples[0].cpu, 89.2)
+        XCTAssertEqual(result[1].samples.first?.cpu, 89.2)
     }
 
     func testFrameIsHandedBackOnItsLastRow() {
@@ -168,7 +179,7 @@ final class TopParserTests: XCTestCase {
     }
 }
 
-final class LineSplitterTests: XCTestCase {
+final class LineSplitterTests: StopAtFirstFailure {
     func testLineCutAcrossChunksArrivesWhole() {
         var splitter = LineSplitter()
         XCTAssertEqual(splitter.append(Data("first\nsec".utf8)), ["first"])
@@ -212,7 +223,7 @@ private func sample(_ pid: Int, command: String, cpu: Double? = 22.1, memory: UI
     return TopSample(pid: pid, ppid: 1, user: "root", cpu: cpu, memory: memory, threads: 25, state: "sleeping", cpuTime: 100, command: command)
 }
 
-final class ProcessMergerTests: XCTestCase {
+final class ProcessMergerTests: StopAtFirstFailure {
     func testCPUIsTheShareOfOneCoreUsedSinceTheLastSample() {
         var merger = ProcessMerger()
         let first = merger.merge([native(10, cpuNanos: 1_000_000_000)], at: 100, top: nil)
@@ -304,7 +315,7 @@ private func entry(_ pid: Int, _ name: String, user: String = "josh", cpu: Doubl
     return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: 1, user: user, name: name, path: path, cpu: cpu, memory: memory, memoryIsExact: true, threads: nil, cpuTime: nil)
 }
 
-final class ProcessTableTests: XCTestCase {
+final class ProcessTableTests: StopAtFirstFailure {
     private let list = [
         entry(30, "Finder", cpu: 1.5, memory: 400),
         entry(10, "kernel_task", user: "root", cpu: nil, memory: nil),
@@ -327,12 +338,12 @@ final class ProcessTableTests: XCTestCase {
         XCTAssertEqual(self.pids(by: .memory, ascending: true), [40, 50, 30, 20, 10])
     }
 
-    func testEqualRowsKeepPidOrderBothWays() {
+    func testEqualRowsKeepPidOrderBothWays() throws {
         // 30 and 50 both use 1.5: their order must not flip with the sort direction.
         let down = self.pids(by: .cpu, ascending: false)
         let up = self.pids(by: .cpu, ascending: true)
-        XCTAssertLessThan(down.firstIndex(of: 30)!, down.firstIndex(of: 50)!)
-        XCTAssertLessThan(up.firstIndex(of: 30)!, up.firstIndex(of: 50)!)
+        XCTAssertLessThan(try XCTUnwrap(down.firstIndex(of: 30)), try XCTUnwrap(down.firstIndex(of: 50)))
+        XCTAssertLessThan(try XCTUnwrap(up.firstIndex(of: 30)), try XCTUnwrap(up.firstIndex(of: 50)))
     }
 
     func testSortsByNameIgnoringCase() {
@@ -374,7 +385,7 @@ final class ProcessTableTests: XCTestCase {
     }
 }
 
-final class ProcessFormatTests: XCTestCase {
+final class ProcessFormatTests: StopAtFirstFailure {
     func testCPU() {
         XCTAssertEqual(ProcessFormat.cpu(89.24), "89.2")
         XCTAssertEqual(ProcessFormat.cpu(0), "0.0")
@@ -410,7 +421,7 @@ final class ProcessFormatTests: XCTestCase {
     }
 }
 
-final class ProcessNamingTests: XCTestCase {
+final class ProcessNamingTests: StopAtFirstFailure {
     func testHelperGetsTheOuterApp() {
         XCTAssertEqual(
             ProcessNaming.appBundlePath(forExecutable: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)"),
@@ -432,7 +443,7 @@ final class ProcessNamingTests: XCTestCase {
     }
 }
 
-final class CorpusTests: XCTestCase {
+final class CorpusTests: StopAtFirstFailure {
     /// Every row of a real capture must be read, and every frame must hold as many rows as
     /// its header says. Skipped unless STATS_TOP_CORPUS names a capture.
     func testEveryRowOfARealCaptureIsRead() throws {
