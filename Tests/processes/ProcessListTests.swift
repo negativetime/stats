@@ -407,7 +407,7 @@ final class ProcessScopeTests: StopAtFirstFailure {
         entry(901, "Code", uid: 501, isApp: true, cpu: 30),
         entry(902, "Code Helper (Renderer)", uid: 501, cpu: 50),
         entry(903, "bun", uid: 501, cpu: 5),
-        entry(950, "someone else's shell", user: "guest", uid: 502),
+        entry(950, "someone else's shell", user: "guest", uid: 503),
         entry(951, "first ordinary account", user: "admin", uid: 500),
         entry(960, "an installer's service", user: "_BGMXPCHelper", uid: 502)
     ]
@@ -425,7 +425,7 @@ final class ProcessScopeTests: StopAtFirstFailure {
     }
 
     func testMineFollowsTheCurrentUser() {
-        let guest = ProcessTable.arrange(self.list, scope: .mine, currentUID: 502, search: "", by: .pid, ascending: true)
+        let guest = ProcessTable.arrange(self.list, scope: .mine, currentUID: 503, search: "", by: .pid, ascending: true)
         XCTAssertEqual(guest.map { $0.pid }, [950])
     }
 
@@ -451,7 +451,7 @@ final class ProcessScopeTests: StopAtFirstFailure {
     func testAServiceAccountAboveFiveHundredIsSystem() {
         // Real case: Background Music installs _BGMXPCHelper as uid 502, beside the people.
         XCTAssertTrue(ProcessScope.system.includes(self.list[10], currentUID: self.me))
-        XCTAssertFalse(ProcessScope.system.includes(self.list[8], currentUID: self.me), "a person with the same uid range is not")
+        XCTAssertFalse(ProcessScope.system.includes(self.list[8], currentUID: self.me), "a person in the same uid range is not")
     }
 
     func testAnotherPersonsProcessIsNeitherMineNorSystem() {
