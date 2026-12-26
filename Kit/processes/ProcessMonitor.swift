@@ -13,7 +13,8 @@
 //  Both were measured on macOS 27.3 (Apple M5 Pro), where top's MEM column and the native
 //  footprint agreed to the megabyte and its TIME column matched the native CPU time.
 //  Disk figures come from the native counters alone (top has no disk column), so other
-//  users' processes show none.
+//  users' processes show none. Network figures come from /usr/bin/nettop, run once a sample
+//  (0.04 s for 84 processes with sockets, 2026-12-26); it reports every user's processes.
 //
 
 import AppKit
@@ -122,6 +123,37 @@ enum ProcessProbe {
         guard let function = ProcessProbe.responsibleFunction else { return nil }
         let result = function(CInt(pid))
         return result > 0 || (result == 0 && pid == 0) ? Int(result) : nil
+    }
+
+    /// nettop's rows by pid, or nil when it failed, took over two seconds, or printed other
+    /// columns. Run on the sampling queue, so the limit keeps a stuck run from stalling it.
+    static func network() -> [Int: NettopRow]? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+        process.arguments = ["-P", "-L", "1", "-n", "-k", NettopParser.hiddenColumns]
+        process.environment = ["LC_ALL": "C"]
+        let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        // Read while it runs: a full pipe would stop it.
+        var output = Data()
+        let reader = DispatchWorkItem { output = pipe.fileHandleForReading.readDataToEndOfFile() }
+        DispatchQueue.global(qos: .utility).async(execute: reader)
+        guard done.wait(timeout: .now() + 2) == .success else {
+            process.terminate()
+            return nil
+        }
+        guard reader.wait(timeout: .now() + 1) == .success, process.terminationStatus == 0 else { return nil }
+        return NettopParser.parse(String(decoding: output, as: UTF8.self))
     }
 
     static func userName(uid: uid_t) -> String {
@@ -330,7 +362,7 @@ public final class ProcessMonitor {
 
         // An old frame is worse than none: it would show a quiet process as busy.
         let fresh = self.topFrameTime.map { now - $0 <= Double(self.topInterval) * 3 } ?? false
-        let entries = self.merger.merge(processes, at: now, top: fresh ? self.topFrame : nil)
+        let entries = self.merger.merge(processes, at: now, top: fresh ? self.topFrame : nil, network: ProcessProbe.network())
 
         DispatchQueue.main.async { [weak self] in
             guard let self, run == self.delivering else { return }

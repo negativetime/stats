@@ -63,11 +63,11 @@ public func quitStatsAfterAsking() -> Bool {
 }
 
 public final class ProcessesWindow: NSWindow, NSWindowDelegate {
-    /// The saved size and place. The ".2" is the layout: a frame saved before the Disk column
-    /// was sized for one column fewer, so it is left behind rather than squeezing this one
-    /// (the first one, 780 points wide, was saved 2026-12-26). Bump it when columns change.
-    private static let frameName = "com.langberg.Stats.Processes.WindowFrame.2"
-    private static let size = NSSize(width: 870, height: 540)
+    /// The saved size and place. The number is the layout: a frame saved for fewer columns is
+    /// left behind rather than squeezing these (".2" was before the Network column, the first
+    /// one before Disk, 780 points wide, saved 2026-12-26). Bump it when columns change.
+    private static let frameName = "com.langberg.Stats.Processes.WindowFrame.3"
+    private static let size = NSSize(width: 960, height: 540)
 
     public var onClose: (() -> Void)?
     public let list: ProcessListViewController
@@ -240,6 +240,7 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
         .cpu: "CPU %",
         .memory: "Memory",
         .disk: "Disk",
+        .network: "Network",
         .threads: "Threads",
         .cpuTime: "CPU Time"
     ]
@@ -250,6 +251,7 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
         .cpu: (56, 62),
         .memory: (72, 84),
         .disk: (72, 84),
+        .network: (72, 84),
         .threads: (56, 62),
         .cpuTime: (72, 84)
     ]
@@ -272,7 +274,7 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
     // MARK: - view
 
     public override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 870, height: 540))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
 
         self.searchField.translatesAutoresizingMaskIntoConstraints = false
         self.searchField.placeholderString = NSLocalizedString("Name, user or PID", comment: "")
@@ -678,6 +680,14 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
                 )
             } else if row.memory != nil && !exact {
                 cell.toolTip = NSLocalizedString("macOS gives disk figures only for your own processes.", comment: "")
+            }
+        case .network:
+            cell.textField?.stringValue = ProcessFormat.rate(row.networkRate)
+            if let entry, let received = entry.networkInRate, let sent = entry.networkOutRate {
+                cell.toolTip = String(
+                    format: NSLocalizedString("Received %@, sent %@", comment: ""),
+                    ProcessFormat.rate(received), ProcessFormat.rate(sent)
+                )
             }
         case .threads:
             cell.textField?.stringValue = row.threads.map { "\($0)" } ?? ProcessFormat.missing

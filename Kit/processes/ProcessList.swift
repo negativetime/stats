@@ -281,6 +281,54 @@ public struct NativeProcess: Equatable {
     }
 }
 
+// MARK: - nettop
+
+/// One process in nettop's output: bytes received and sent over its sockets so far. Measured
+/// 2026-12-26: the counts are exact (a known 10 MB/s over loopback read 10 MB/s each side), and
+/// a process's total does not drop when one of its connections closes.
+public struct NettopRow: Equatable {
+    public let name: String
+    public let bytesIn: UInt64
+    public let bytesOut: UInt64
+
+    public init(name: String, bytesIn: UInt64, bytesOut: UInt64) {
+        self.name = name
+        self.bytesIn = bytesIn
+        self.bytesOut = bytesOut
+    }
+}
+
+/// Reads `nettop -P -L 1 -n -k <hiddenColumns>`, which leaves bytes_in and bytes_out.
+public enum NettopParser {
+    /// The columns to leave out (the list upstream's Network module uses).
+    public static let hiddenColumns = "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"
+    static let header = ",bytes_in,bytes_out,"
+
+    /// Rows by pid, or nil when the output is not in the columns asked for: they are never
+    /// read by position from a header this parser did not expect.
+    public static func parse(_ output: String) -> [Int: NettopRow]? {
+        var lines = output.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map(String.init)
+        guard let first = lines.first, first.trimmingCharacters(in: .whitespaces) == NettopParser.header else { return nil }
+        lines.removeFirst()
+
+        var rows: [Int: NettopRow] = [:]
+        for line in lines {
+            // "name.pid,in,out," with a trailing comma. Read from the right: a name may hold
+            // commas and dots, the numbers never do.
+            var text = Substring(line)
+            if text.hasSuffix(",") { text = text.dropLast() }
+            let fields = text.split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count >= 3,
+                  let bytesOut = UInt64(fields[fields.count - 1]),
+                  let bytesIn = UInt64(fields[fields.count - 2]) else { continue }
+            let label = fields[0..<(fields.count - 2)].joined(separator: ",")
+            guard let dot = label.lastIndex(of: "."), let pid = Int(label[label.index(after: dot)...]), pid >= 0 else { continue }
+            rows[pid] = NettopRow(name: String(label[..<dot]), bytesIn: bytesIn, bytesOut: bytesOut)
+        }
+        return rows
+    }
+}
+
 /// One row of the process list.
 public struct ProcessEntry: Equatable {
     public let identity: ProcessIdentity
@@ -303,6 +351,17 @@ public struct ProcessEntry: Equatable {
     public let diskReadRate: Double?
     public let diskWriteRate: Double?
 
+    /// Bytes a second received and sent since the last sample, from nettop. Every user's
+    /// processes have them; nil until two samples exist, or when nettop gave nothing.
+    public let networkInRate: Double?
+    public let networkOutRate: Double?
+
+    /// Received and sent together: what the Network column shows. nil unless both are known.
+    public var networkRate: Double? {
+        guard let received = self.networkInRate, let sent = self.networkOutRate else { return nil }
+        return received + sent
+    }
+
     /// The process macOS holds responsible for this one (nil for another user's).
     public let responsiblePID: Int?
     /// The app's bundle when this process is a running app.
@@ -316,7 +375,7 @@ public struct ProcessEntry: Equatable {
 
     public var pid: Int { self.identity.pid }
 
-    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, name: String, path: String?, isApp: Bool, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?, diskReadRate: Double? = nil, diskWriteRate: Double? = nil, responsiblePID: Int? = nil, bundlePath: String? = nil) {
+    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, name: String, path: String?, isApp: Bool, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?, diskReadRate: Double? = nil, diskWriteRate: Double? = nil, responsiblePID: Int? = nil, bundlePath: String? = nil, networkInRate: Double? = nil, networkOutRate: Double? = nil) {
         self.identity = identity
         self.ppid = ppid
         self.uid = uid
@@ -333,6 +392,8 @@ public struct ProcessEntry: Equatable {
         self.diskWriteRate = diskWriteRate
         self.responsiblePID = responsiblePID
         self.bundlePath = bundlePath
+        self.networkInRate = networkInRate
+        self.networkOutRate = networkOutRate
     }
 }
 
@@ -344,6 +405,7 @@ public protocol ProcessRow {
     var cpu: Double? { get }
     var memory: UInt64? { get }
     var diskRate: Double? { get }
+    var networkRate: Double? { get }
     var threads: Int? { get }
     var cpuTime: Double? { get }
 }
@@ -359,6 +421,7 @@ public struct ProcessGroup: ProcessRow {
     public let memory: UInt64?
     public let memoryIsExact: Bool
     public let diskRate: Double?
+    public let networkRate: Double?
     public let threads: Int?
     public let cpuTime: Double?
 
@@ -374,6 +437,7 @@ public struct ProcessGroup: ProcessRow {
         self.memory = ProcessGroup.total(members.map { $0.memory })
         self.memoryIsExact = members.allSatisfy { $0.memory == nil || $0.memoryIsExact }
         self.diskRate = ProcessGroup.total(members.map { $0.diskRate })
+        self.networkRate = ProcessGroup.total(members.map { $0.networkRate })
         self.threads = ProcessGroup.total(members.map { $0.threads })
         self.cpuTime = ProcessGroup.total(members.map { $0.cpuTime })
     }
@@ -410,10 +474,14 @@ public enum ProcessNode {
 /// Turns samples into rows. It keeps the previous CPU counter of every process so it can
 /// work out a rate, and drops the counter of any process that is gone.
 public struct ProcessMerger {
+    /// The counters seen for a process last time. Each kind is kept only when it was read:
+    /// another user's process has network counters (from nettop) but no CPU or disk ones.
     private struct Counters {
-        let cpuNanos: UInt64
-        let diskRead: UInt64
-        let diskWritten: UInt64
+        var cpuNanos: UInt64?
+        var diskRead: UInt64?
+        var diskWritten: UInt64?
+        var networkIn: UInt64?
+        var networkOut: UInt64?
     }
 
     private var previous: [ProcessIdentity: Counters] = [:]
@@ -424,7 +492,9 @@ public struct ProcessMerger {
     /// - Parameters:
     ///   - time: seconds on a clock that only moves forward.
     ///   - top: the latest frame from top, or nil when there is none fresh enough to use.
-    public mutating func merge(_ processes: [NativeProcess], at time: Double, top: TopFrame?) -> [ProcessEntry] {
+    ///   - network: nettop's rows by pid, read with this sample, or nil when nettop gave none.
+    ///     nettop lists every process that has a socket, so one it leaves out had no traffic.
+    public mutating func merge(_ processes: [NativeProcess], at time: Double, top: TopFrame?, network: [Int: NettopRow]? = nil) -> [ProcessEntry] {
         let interval = self.previousTime.map { time - $0 }
         var fromTop: [Int: TopSample] = [:]
         top?.samples.forEach { fromTop[$0.pid] = $0 }
@@ -441,14 +511,37 @@ public struct ProcessMerger {
             var cpuTime: Double?
             var diskRead: Double?
             var diskWrite: Double?
+            var networkIn: Double?
+            var networkOut: Double?
+            let before = interval.flatMap { $0 > 0 ? self.previous[process.identity] : nil }
+            var now = Counters()
+
+            if let network {
+                if let row = network[process.identity.pid] {
+                    // A row under another program's name is another process on a reused pid.
+                    if ProcessMerger.sameProcess(comm: process.comm, command: row.name) {
+                        now.networkIn = row.bytesIn
+                        now.networkOut = row.bytesOut
+                        if let interval {
+                            networkIn = ProcessMerger.rate(from: before?.networkIn, to: row.bytesIn, over: interval)
+                            networkOut = ProcessMerger.rate(from: before?.networkOut, to: row.bytesOut, over: interval)
+                        }
+                    }
+                } else {
+                    networkIn = 0
+                    networkOut = 0
+                }
+            }
 
             if let usage = process.usage {
-                if let before = self.previous[process.identity], let interval, interval > 0 {
-                    cpu = ProcessMerger.rate(from: before.cpuNanos, to: usage.cpuNanos, over: interval).map { $0 / 1_000_000_000 * 100 }
-                    diskRead = ProcessMerger.rate(from: before.diskRead, to: usage.diskRead, over: interval)
-                    diskWrite = ProcessMerger.rate(from: before.diskWritten, to: usage.diskWritten, over: interval)
+                if let interval {
+                    cpu = ProcessMerger.rate(from: before?.cpuNanos, to: usage.cpuNanos, over: interval).map { $0 / 1_000_000_000 * 100 }
+                    diskRead = ProcessMerger.rate(from: before?.diskRead, to: usage.diskRead, over: interval)
+                    diskWrite = ProcessMerger.rate(from: before?.diskWritten, to: usage.diskWritten, over: interval)
                 }
-                counters[process.identity] = Counters(cpuNanos: usage.cpuNanos, diskRead: usage.diskRead, diskWritten: usage.diskWritten)
+                now.cpuNanos = usage.cpuNanos
+                now.diskRead = usage.diskRead
+                now.diskWritten = usage.diskWritten
                 memory = usage.footprint
                 exact = true
                 threads = usage.threads
@@ -459,6 +552,7 @@ public struct ProcessMerger {
                 threads = sample.threads
                 cpuTime = sample.cpuTime
             }
+            counters[process.identity] = now
 
             entries.append(ProcessEntry(
                 identity: process.identity,
@@ -476,7 +570,9 @@ public struct ProcessMerger {
                 diskReadRate: diskRead,
                 diskWriteRate: diskWrite,
                 responsiblePID: process.responsiblePID,
-                bundlePath: process.bundlePath
+                bundlePath: process.bundlePath,
+                networkInRate: networkIn,
+                networkOutRate: networkOut
             ))
         }
 
@@ -487,8 +583,8 @@ public struct ProcessMerger {
 
     /// Units a second between two readings of a counter that only goes up. nil when it went
     /// down, which means the reading cannot be trusted.
-    private static func rate(from before: UInt64, to now: UInt64, over interval: Double) -> Double? {
-        guard now >= before else { return nil }
+    private static func rate(from before: UInt64?, to now: UInt64, over interval: Double) -> Double? {
+        guard let before, interval > 0, now >= before else { return nil }
         return Double(now - before) / interval
     }
 
@@ -522,7 +618,7 @@ public enum ProcessScope: String, CaseIterable {
 }
 
 public enum ProcessColumn: String, CaseIterable {
-    case name, pid, user, cpu, memory, disk, threads, cpuTime
+    case name, pid, user, cpu, memory, disk, network, threads, cpuTime
 }
 
 public enum ProcessTable {
@@ -675,6 +771,7 @@ public enum ProcessTable {
         case .cpu: return ProcessTable.orderOptional(a.cpu, b.cpu)
         case .memory: return ProcessTable.orderOptional(a.memory, b.memory)
         case .disk: return ProcessTable.orderOptional(a.diskRate, b.diskRate)
+        case .network: return ProcessTable.orderOptional(a.networkRate, b.networkRate)
         case .threads: return ProcessTable.orderOptional(a.threads, b.threads)
         case .cpuTime: return ProcessTable.orderOptional(a.cpuTime, b.cpuTime)
         }

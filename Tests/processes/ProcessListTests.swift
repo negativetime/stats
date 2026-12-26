@@ -346,6 +346,59 @@ final class ProcessMergerTests: StopAtFirstFailure {
         XCTAssertNil(entries[0].diskRate, "but top has no disk column, and nothing is made up")
     }
 
+    func testNetworkRateIsBytesPerSecondSinceTheLastSample() {
+        var merger = ProcessMerger()
+        let first = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 100, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 1000, bytesOut: 100)])
+        XCTAssertNil(first[0].networkRate, "one sample is not a rate")
+        let second = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 102, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 21_000, bytesOut: 4_100)])
+        XCTAssertEqual(second[0].networkInRate ?? -1, 10_000, accuracy: 0.001)
+        XCTAssertEqual(second[0].networkOutRate ?? -1, 2_000, accuracy: 0.001)
+        XCTAssertEqual(second[0].networkRate ?? -1, 12_000, accuracy: 0.001, "the column shows received and sent together")
+    }
+
+    func testAProcessNettopDoesNotListHasNoTraffic() {
+        var merger = ProcessMerger()
+        let entries = merger.merge([native(10, cpuNanos: 0)], at: 100, top: nil, network: [:])
+        XCTAssertEqual(entries[0].networkRate, 0, "nettop lists every process with a socket; one it leaves out has none")
+    }
+
+    func testWithoutANettopSampleThereIsNoFigure() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 100, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 0, bytesOut: 0)])
+        XCTAssertNil(merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 102, top: nil, network: nil)[0].networkRate)
+    }
+
+    func testOtherUsersProcessesGetNetworkFigures() {
+        // nettop reports every user's processes, unlike the disk counters.
+        var merger = ProcessMerger()
+        _ = merger.merge([native(300, comm: "mDNSResponder", user: "_mdnsresponder", uid: 65)], at: 100, top: nil, network: [300: NettopRow(name: "mDNSResponder", bytesIn: 500, bytesOut: 500)])
+        let entries = merger.merge([native(300, comm: "mDNSResponder", user: "_mdnsresponder", uid: 65)], at: 102, top: nil, network: [300: NettopRow(name: "mDNSResponder", bytesIn: 900, bytesOut: 700)])
+        XCTAssertEqual(entries[0].networkRate ?? -1, 300, accuracy: 0.001)
+        XCTAssertNil(entries[0].diskRate)
+    }
+
+    func testANewProcessOnAnOldPidStartsItsNetworkRateOver() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, start: 1, comm: "curl", cpuNanos: 0)], at: 100, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 1 << 30, bytesOut: 0)])
+        let entries = merger.merge([native(10, start: 2, comm: "curl", cpuNanos: 0)], at: 102, top: nil, network: [10: NettopRow(name: "curl", bytesIn: (1 << 30) + 10, bytesOut: 0)])
+        XCTAssertNil(entries[0].networkRate)
+    }
+
+    func testANettopRowForAnotherProgramOnThePidIsNotUsed() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 100, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 0, bytesOut: 0)])
+        let entries = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 102, top: nil, network: [10: NettopRow(name: "sshd", bytesIn: 5000, bytesOut: 0)])
+        XCTAssertNil(entries[0].networkRate, "a row with another program's name is not this process's: no figure rather than a wrong one")
+    }
+
+    func testANetworkCounterThatWentDownGivesNoRate() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 100, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 500, bytesOut: 500)])
+        let entries = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 102, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 100, bytesOut: 900)])
+        XCTAssertNil(entries[0].networkRate)
+        XCTAssertEqual(entries[0].networkOutRate ?? -1, 200, accuracy: 0.001)
+    }
+
     func testOwnerAndAppFlagAreCarriedToTheRow() {
         var merger = ProcessMerger()
         let entries = merger.merge([native(10, uid: 501, isApp: true), native(11, user: "root", uid: 0)], at: 100, top: nil)
@@ -364,8 +417,8 @@ final class ProcessMergerTests: StopAtFirstFailure {
     }
 }
 
-private func entry(_ pid: Int, _ name: String, user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil, diskRead: Double? = nil, diskWrite: Double? = nil, threads: Int? = nil, exact: Bool = true, responsible: Int? = nil, bundle: String? = nil, ppid: Int = 1) -> ProcessEntry {
-    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: ppid, uid: uid, user: user, name: name, path: path, isApp: isApp, cpu: cpu, memory: memory, memoryIsExact: exact, threads: threads, cpuTime: nil, diskReadRate: diskRead, diskWriteRate: diskWrite, responsiblePID: responsible, bundlePath: bundle)
+private func entry(_ pid: Int, _ name: String, user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil, diskRead: Double? = nil, diskWrite: Double? = nil, threads: Int? = nil, exact: Bool = true, responsible: Int? = nil, bundle: String? = nil, ppid: Int = 1, netIn: Double? = nil, netOut: Double? = nil) -> ProcessEntry {
+    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: ppid, uid: uid, user: user, name: name, path: path, isApp: isApp, cpu: cpu, memory: memory, memoryIsExact: exact, threads: threads, cpuTime: nil, diskReadRate: diskRead, diskWriteRate: diskWrite, responsiblePID: responsible, bundlePath: bundle, networkInRate: netIn, networkOutRate: netOut)
 }
 
 final class ProcessTableTests: StopAtFirstFailure {
@@ -405,6 +458,11 @@ final class ProcessTableTests: StopAtFirstFailure {
         XCTAssertEqual(ProcessTable.arrange(list, search: "", by: .disk, ascending: true).map { $0.pid }, [1, 4, 3, 2])
     }
 
+    func testSortsByNetworkWithTheBusiestFirstAndUnknownLast() {
+        let list = [entry(1, "a", netIn: 0, netOut: 0), entry(2, "b"), entry(3, "c", netIn: 100, netOut: 900), entry(4, "d", netIn: 600, netOut: 0)]
+        XCTAssertEqual(ProcessTable.arrange(list, search: "", by: .network, ascending: false).map { $0.pid }, [3, 4, 1, 2])
+    }
+
     func testSortsByNameIgnoringCase() {
         XCTAssertEqual(self.pids(by: .name, ascending: true), [20, 50, 30, 10, 40])
         XCTAssertEqual(self.pids(by: .name, ascending: false), [40, 10, 30, 50, 20])
@@ -441,6 +499,46 @@ final class ProcessTableTests: StopAtFirstFailure {
 
     func testBlankSearchShowsEverything() {
         XCTAssertEqual(self.pids("   ", by: .pid, ascending: true), [10, 20, 30, 40, 50])
+    }
+}
+
+/// Lines as /usr/bin/nettop printed them on macOS 27.3, 2026-12-26: "name.pid,bytes in,bytes out,".
+final class NettopParserTests: StopAtFirstFailure {
+    private let sample = """
+        ,bytes_in,bytes_out,
+        launchd.1,0,0,
+        syslogd.642,0,1645,
+        apsd.650,177595,670453,
+        com.apple.WebKit.Networking.3071,9482113,120443,
+        Python.48599,0,59768832,
+        """
+
+    func testReadsEveryRow() throws {
+        let rows = try XCTUnwrap(NettopParser.parse(self.sample))
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(rows[650], NettopRow(name: "apsd", bytesIn: 177595, bytesOut: 670453))
+        XCTAssertEqual(rows[1], NettopRow(name: "launchd", bytesIn: 0, bytesOut: 0))
+        XCTAssertEqual(rows[48599]?.bytesOut, 59768832)
+    }
+
+    func testANameWithDotsKeepsThemAndThePidIsAfterTheLast() throws {
+        let rows = try XCTUnwrap(NettopParser.parse(self.sample))
+        XCTAssertEqual(rows[3071]?.name, "com.apple.WebKit.Networking")
+    }
+
+    func testANameWithACommaStaysWhole() throws {
+        let rows = try XCTUnwrap(NettopParser.parse(",bytes_in,bytes_out,\nOdd, Name.77,5,6,\n"))
+        XCTAssertEqual(rows[77], NettopRow(name: "Odd, Name", bytesIn: 5, bytesOut: 6))
+    }
+
+    func testABadLineIsSkippedNotGuessed() throws {
+        let rows = try XCTUnwrap(NettopParser.parse(",bytes_in,bytes_out,\nno pid here,1,2,\nok.5,x,2,\ngood.9,3,4,\n"))
+        XCTAssertEqual(Array(rows.keys), [9])
+    }
+
+    func testOtherColumnsMeanTheFormatChanged() {
+        XCTAssertNil(NettopParser.parse("time,,interface,state,bytes_in,bytes_out,\nlaunchd.1,x,y,z,0,0,\n"), "never read columns by position from a header it did not ask for")
+        XCTAssertNil(NettopParser.parse(""))
     }
 }
 
@@ -581,8 +679,8 @@ final class ProcessGroupingTests: StopAtFirstFailure {
         entry(1, "launchd", user: "root", uid: 0, exact: false),
         entry(680, "WindowServer", user: "_windowserver", uid: 88, cpu: 22, memory: 700, exact: false),
         entry(100, "Code", isApp: true, cpu: 3, memory: 100, path: code + "/Contents/MacOS/Electron", diskRead: 1, diskWrite: 1, threads: 30, responsible: 100, bundle: code),
-        entry(101, "Code Helper (Renderer)", cpu: 40, memory: 500, path: code + "/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)", diskRead: 2, diskWrite: 2, threads: 20, responsible: 100),
-        entry(102, "Code Helper (Plugin)", cpu: 20, memory: 300, path: code + "/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)", diskRead: 0, diskWrite: 4, threads: 10, responsible: 100),
+        entry(101, "Code Helper (Renderer)", cpu: 40, memory: 500, path: code + "/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)", diskRead: 2, diskWrite: 2, threads: 20, responsible: 100, netIn: 1, netOut: 2),
+        entry(102, "Code Helper (Plugin)", cpu: 20, memory: 300, path: code + "/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)", diskRead: 0, diskWrite: 4, threads: 10, responsible: 100, netIn: 4, netOut: 0),
         entry(103, "zsh", cpu: 0, memory: 5, path: "/bin/zsh", responsible: 100),
         entry(104, "cpptools", cpu: 90, memory: 900, path: "/Users/josh/.vscode/extensions/ms-vscode.cpptools-1.2/bin/cpptools", responsible: 100),
         entry(200, "Safari", isApp: true, cpu: 1, memory: 200, path: safari + "/Contents/MacOS/Safari", responsible: 200, bundle: safari),
@@ -694,6 +792,7 @@ final class ProcessGroupingTests: StopAtFirstFailure {
         XCTAssertTrue(g.memoryIsExact)
         XCTAssertEqual(g.threads, 60)
         XCTAssertEqual(g.diskRate ?? -1, 10, accuracy: 0.0001)
+        XCTAssertEqual(g.networkRate ?? -1, 7, accuracy: 0.0001, "3 + 4 sent by two helpers; the third shows nothing")
         XCTAssertEqual(g.name, "Code")
         XCTAssertEqual(g.pid, 100, "a group's pid is its app's")
     }

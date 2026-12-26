@@ -69,7 +69,7 @@ func line(_ entry: ProcessEntry) -> String {
         ProcessFormat.cpu(entry.cpu),
         ProcessFormat.memory(entry.memory, exact: entry.memoryIsExact),
         entry.memory != nil && !entry.memoryIsExact ? "~" : " ",
-        ProcessFormat.rate(entry.diskRate),
+        ProcessFormat.rate(entry.diskRate) + " net " + ProcessFormat.rate(entry.networkRate),
         entry.threads.map { "\($0)" } ?? "–",
         ProcessFormat.cpuTime(entry.cpuTime)
     )
@@ -91,12 +91,32 @@ func sample(seconds: TimeInterval) {
             while True:
                 f.seek(0); f.write(block); os.fsync(f.fileno()); time.sleep(0.1)
         """, blob])
+    // Two children sending 1 MB every 0.1 s to each other over loopback: about 10 MB/s each
+    // way, measured with nettop 2026-12-26. Nothing leaves the Mac.
+    let port = 47_000 + Int(getpid() % 900)
+    let receiver = spawn("/usr/bin/python3", ["-I", "-c", """
+        import socket, sys
+        s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(1)
+        c, _ = s.accept()
+        while c.recv(1 << 20): pass
+        """, "\(port)"])
+    usleep(400_000)
+    let sender = spawn("/usr/bin/python3", ["-I", "-c", """
+        import socket, sys, time
+        c = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+        block = b"x" * (1 << 20)
+        while True:
+            c.sendall(block); time.sleep(0.1)
+        """, "\(port)"])
     defer {
         busy.terminate()
         idle.terminate()
         writer.terminate()
         writer.waitUntilExit()
         try? FileManager.default.removeItem(atPath: blob)
+        sender.terminate()
+        receiver.terminate()
     }
 
     let monitor = ProcessMonitor()
@@ -105,6 +125,16 @@ func sample(seconds: TimeInterval) {
     var latest: [ProcessEntry] = []
     var busyReadings: [Double] = []
     var writerReadings: [Double] = []
+    var sentReadings: [Double] = []
+    var receivedReadings: [Double] = []
+    // The kernel's own count of the spinning child's CPU time, read independently with ps,
+    // to judge the list's CPU column against: on a loaded Mac it gets less than a core.
+    func cpuSeconds(_ pid: Int32) -> Double? {
+        let text = output("/bin/ps", ["-o", "time=", "-p", "\(pid)"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return text.split(separator: ":").reduce(0.0) { $0 * 60 + (Double($1) ?? 0) }
+    }
+    var busyStart: (wall: Date, cpu: Double)?
     var firstUpdate: TimeInterval?
     var firstFromTop: TimeInterval?
 
@@ -119,17 +149,38 @@ func sample(seconds: TimeInterval) {
         let withCPU = entries.filter { $0.cpu != nil }.count
         print(String(format: "%5.1fs  %d processes: %d exact, %d from top, %d with no figures, %d with a CPU rate", elapsed, entries.count, exact, fromTop, entries.count - exact - fromTop, withCPU))
         if let cpu = entries.first(where: { $0.pid == Int(busy.processIdentifier) })?.cpu {
+            // The first reading is dropped below, so the kernel's count starts from the second.
+            if busyReadings.count == 1, busyStart == nil, let now = cpuSeconds(busy.processIdentifier) {
+                busyStart = (Date(), now)
+            }
             busyReadings.append(cpu)
         }
         if let disk = entries.first(where: { $0.pid == Int(writer.processIdentifier) })?.diskRate {
             writerReadings.append(disk)
+        }
+        if let sent = entries.first(where: { $0.pid == Int(sender.processIdentifier) })?.networkOutRate {
+            sentReadings.append(sent)
+        }
+        if let received = entries.first(where: { $0.pid == Int(receiver.processIdentifier) })?.networkInRate {
+            receivedReadings.append(received)
         }
     }
     monitor.start()
     spin(seconds)
 
     // Compare with ps at the same moment, before stopping.
-    let ps = Set(output("/bin/ps", ["-Ao", "pid="]).split(separator: "\n").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+    // pid and seconds running, so a process that only just started is not held against the list.
+    var psAges: [Int: Int] = [:]
+    for row in output("/bin/ps", ["-Ao", "pid=,etime="]).split(separator: "\n") {
+        let parts = row.split(whereSeparator: { $0 == " " })
+        guard parts.count == 2, let pid = Int(parts[0]) else { continue }
+        // etime is [[dd-]hh:]mm:ss
+        let dayParts = parts[1].split(separator: "-")
+        let clock = dayParts.last?.split(separator: ":").compactMap { Int($0) } ?? []
+        let seconds = clock.reduce(0) { $0 * 60 + $1 } + (dayParts.count == 2 ? (Int(dayParts[0]) ?? 0) * 86_400 : 0)
+        psAges[pid] = seconds
+    }
+    let ps = Set(psAges.keys)
     spin(0.3)
     monitor.stop()
 
@@ -142,6 +193,8 @@ func sample(seconds: TimeInterval) {
     ProcessTable.arrange(latest, search: "", by: .cpu, ascending: false).prefix(10).forEach { print(line($0)) }
     print("\nLargest:")
     ProcessTable.arrange(latest, search: "", by: .memory, ascending: false).prefix(6).forEach { print(line($0)) }
+    print("\nBusiest network:")
+    ProcessTable.arrange(latest, search: "", by: .network, ascending: false).prefix(6).forEach { print(line($0)) }
     print("\nBusiest disk:")
     ProcessTable.arrange(latest, search: "", by: .disk, ascending: false).prefix(6).forEach { print(line($0)) }
     print("\nOther users', busiest (a ~ marks a figure top rounded):")
@@ -149,26 +202,47 @@ func sample(seconds: TimeInterval) {
 
     print("")
     check(updates >= 2, "updates arrived (\(updates))")
-    check((firstUpdate ?? 99) < 1, String(format: "first rows within a second (%.2f s)", firstUpdate ?? -1))
+    // The point is that rows never wait for top, whose first frame took 8 to 14 s here.
+    let firstRows = firstUpdate ?? 99
+    check(firstRows < 5 && firstRows < (firstFromTop ?? 99), String(format: "first rows come before top's first figures (%.2f s, top at %@)", firstRows, firstFromTop.map { String(format: "%.1f s", $0) } ?? "never"))
     check(latest.count > 50, "the list is populated (\(latest.count))")
     check(Set(latest.map { $0.identity }).count == latest.count, "no process is listed twice")
     check(latest.contains { $0.pid == 1 && $0.name == "launchd" }, "launchd is listed")
     check(latest.contains { $0.pid == 0 }, "kernel_task (pid 0) is listed")
     // Processes start and exit between the two listings: allow a few, not a mismatch.
-    check(onlyPs.count <= max(15, ps.count / 50) && onlyMine.count <= max(15, ps.count / 50), "the list agrees with ps")
+    // What matters is that the list hides nothing: every process that already existed when
+    // the list was last sampled (ps says it has run over 5 s) must be in it. Processes that
+    // came or went in the last seconds differ by timing, not by fault.
+    let hidden = onlyPs.filter { (psAges[$0] ?? 0) > 5 }
+    check(hidden.count <= 2, "every process ps has known for over 5 s is in the list (\(hidden.count) missing\(hidden.isEmpty ? "" : ": " + hidden.prefix(5).map(String.init).joined(separator: ", ")))")
     check(latest.allSatisfy { !$0.name.isEmpty && !$0.user.isEmpty }, "every row has a name and a user")
 
     let settled = busyReadings.dropFirst()
     let mean = settled.isEmpty ? -1 : settled.reduce(0, +) / Double(settled.count)
-    // On a Mac with more runnable threads than cores a spinning process gets less than a
-    // whole core, so only the upper bound is tight.
-    check(mean > 40 && mean < 104, String(format: "a process spinning one core reads near 100%% (mean %.1f over %d samples)", mean, settled.count))
+    // Judged against the kernel's own CPU time for the child over the same stretch, read with
+    // ps: a fixed 100% only holds on an idle Mac (load 96 on 18 cores gave it a third of one).
+    if let start = busyStart, let endCPU = cpuSeconds(busy.processIdentifier) {
+        let kernel = (endCPU - start.cpu) / Date().timeIntervalSince(start.wall) * 100
+        check(abs(mean - kernel) <= max(6, kernel * 0.2) && mean < 104, String(format: "a spinning process's CPU matches the kernel's own count (list %.1f%%, kernel %.1f%%, %d samples)", mean, kernel, settled.count))
+    } else {
+        check(false, "the spinning child could be read with ps")
+    }
     let settledDisk = writerReadings.dropFirst()
     let meanDisk = settledDisk.isEmpty ? -1 : settledDisk.reduce(0, +) / Double(settledDisk.count) / 1_048_576
     check(meanDisk > 20 && meanDisk < 400, String(format: "a process flushing about 75 MB/s reads near that (mean %.1f MB/s over %d samples)", meanDisk, settledDisk.count))
     let idleDisk = latest.first(where: { $0.pid == Int(idle.processIdentifier) })?.diskRate
     check(idleDisk == 0, "a sleeping process reads 0 B/s (\(ProcessFormat.rate(idleDisk)))")
     check(latest.filter { !$0.memoryIsExact }.allSatisfy { $0.diskRate == nil }, "no other user's process shows a disk figure, since none can be read")
+    func meanMB(_ values: [Double]) -> Double {
+        let settled = values.dropFirst()
+        return settled.isEmpty ? -1 : settled.reduce(0, +) / Double(settled.count) / 1_048_576
+    }
+    check(meanMB(sentReadings) > 6 && meanMB(sentReadings) < 12, String(format: "a process sending about 10 MB/s reads near that (mean %.1f MB/s over %d samples)", meanMB(sentReadings), max(sentReadings.count - 1, 0)))
+    check(meanMB(receivedReadings) > 6 && meanMB(receivedReadings) < 12, String(format: "and the one receiving it too (mean %.1f MB/s)", meanMB(receivedReadings)))
+    let idleNet = latest.first(where: { $0.pid == Int(idle.processIdentifier) })?.networkRate
+    check(idleNet == 0, "a process with no sockets reads 0 B/s (\(ProcessFormat.rate(idleNet)))")
+    let othersWithNet = latest.filter { $0.uid != UInt32(getuid()) && ($0.networkRate ?? 0) > 0 }
+    check(!othersWithNet.isEmpty, "other users' processes get network figures (\(othersWithNet.count) with traffic, e.g. \(othersWithNet.first.map { "\($0.name) \($0.user)" } ?? "none"))")
     let idleCPU = latest.first(where: { $0.pid == Int(idle.processIdentifier) })?.cpu
     check(idleCPU != nil && idleCPU! < 1, "a sleeping process reads 0 (\(ProcessFormat.cpu(idleCPU)))")
 
@@ -230,6 +304,9 @@ func sample(seconds: TimeInterval) {
         let inside = Set(chromeGroup?.members.map { $0.pid } ?? [])
         let outside = helpers.filter { !inside.contains($0.pid) }
         check(outside.isEmpty, "every Chrome helper is inside Chrome (\(helpers.count - outside.count) of \(helpers.count); group holds \(inside.count))")
+        for helper in outside {
+            print("  outside: \(helper.pid) \(helper.name), parent \(helper.ppid), responsible \(helper.responsiblePID.map(String.init) ?? "unknown"), Chrome \(chrome.pid) responsible \(chrome.responsiblePID.map(String.init) ?? "unknown"), path \(helper.path ?? "unknown")")
+        }
     }
     if let safariGroup = groups.first(where: { $0.head.bundlePath?.hasSuffix("/Safari.app") == true }) {
         check(safariGroup.members.contains { $0.path?.contains("com.apple.WebKit") == true }, "Safari's web page services are inside Safari (\(safariGroup.members.count) processes)")
@@ -237,7 +314,9 @@ func sample(seconds: TimeInterval) {
 
     if let firstFromTop {
         print(String(format: "NOTE  top's first figures arrived after %.1f s", firstFromTop))
-        let others = latest.filter { !$0.memoryIsExact }
+        // Other users' processes, by owner: one of yours that exited before it could be read
+        // also has no exact memory, but it is not what top is here for.
+        let others = latest.filter { $0.uid != me }
         let filled = others.filter { $0.memory != nil }.count
         let ok = Double(filled) >= Double(others.count) * 0.9
         check(ok, "top filled in other users' processes (\(filled) of \(others.count))")

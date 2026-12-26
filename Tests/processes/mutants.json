@@ -140,14 +140,14 @@
   {
     "name": "disk rate is not divided by the time",
     "file": "Kit/processes/ProcessList.swift",
-    "old": "return Double(now - before) / interval",
-    "new": "return Double(now - before)"
+    "old": "        return Double(now - before) / interval",
+    "new": "        return Double(now - before)"
   },
   {
     "name": "read and written counters swapped",
     "file": "Kit/processes/ProcessList.swift",
-    "old": "Counters(cpuNanos: usage.cpuNanos, diskRead: usage.diskRead, diskWritten: usage.diskWritten)",
-    "new": "Counters(cpuNanos: usage.cpuNanos, diskRead: usage.diskWritten, diskWritten: usage.diskRead)"
+    "old": "now.diskRead = usage.diskRead",
+    "new": "now.diskRead = usage.diskWritten"
   },
   {
     "name": "half a disk reading shown as the whole",
@@ -158,8 +158,8 @@
   {
     "name": "a counter that went down gives a rate",
     "file": "Kit/processes/ProcessList.swift",
-    "old": "guard now >= before else { return nil }",
-    "new": "guard now >= before else { return 0 }"
+    "old": "guard let before, interval > 0, now >= before else { return nil }\n        return Double(now - before) / interval",
+    "new": "guard let before, interval > 0 else { return nil }\n        return now >= before ? Double(now - before) / interval : 0"
   },
   {
     "name": "disk rate in thousands, not the Memory column's units",
@@ -262,5 +262,65 @@
     "file": "Kit/processes/ProcessList.swift",
     "old": "for (bundle, index) in Array(headByBundle) where !entries[index].isApp {",
     "new": "for (bundle, index) in Array(headByBundle) {"
+  },
+  {
+    "name": "a process nettop leaves out reads unknown, not 0",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "                } else {\n                    networkIn = 0\n                    networkOut = 0\n                }",
+    "new": "                } else {\n                    networkIn = nil\n                    networkOut = nil\n                }"
+  },
+  {
+    "name": "nettop's row is used whatever program it names",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "if ProcessMerger.sameProcess(comm: process.comm, command: row.name) {",
+    "new": "if true {"
+  },
+  {
+    "name": "received and sent swapped",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "now.networkIn = row.bytesIn",
+    "new": "now.networkIn = row.bytesOut"
+  },
+  {
+    "name": "a name with a comma loses its row",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "let label = fields[0..<(fields.count - 2)].joined(separator: \",\")",
+    "new": "let label = String(fields[0])"
+  },
+  {
+    "name": "the pid is read after the first dot",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "guard let dot = label.lastIndex(of: \".\")",
+    "new": "guard let dot = label.firstIndex(of: \".\")"
+  },
+  {
+    "name": "another header is read anyway",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "guard let first = lines.first, first.trimmingCharacters(in: .whitespaces) == NettopParser.header else { return nil }",
+    "new": "guard let first = lines.first, !first.isEmpty else { return nil }"
+  },
+  {
+    "name": "Network column sorts by disk",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "case .network: return ProcessTable.orderOptional(a.networkRate, b.networkRate)",
+    "new": "case .network: return ProcessTable.orderOptional(a.diskRate, b.diskRate)"
+  },
+  {
+    "name": "a group's network total is its app's alone",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "self.networkRate = ProcessGroup.total(members.map { $0.networkRate })",
+    "new": "self.networkRate = head.networkRate"
+  },
+  {
+    "name": "half a network reading shown as the whole",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "guard let received = self.networkInRate, let sent = self.networkOutRate else { return nil }\n        return received + sent",
+    "new": "return (self.networkInRate ?? 0) + (self.networkOutRate ?? 0)"
+  },
+  {
+    "name": "network rate given on first sight",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "networkIn = ProcessMerger.rate(from: before?.networkIn, to: row.bytesIn, over: interval)",
+    "new": "networkIn = ProcessMerger.rate(from: before?.networkIn ?? 0, to: row.bytesIn, over: interval)"
   }
 ]
