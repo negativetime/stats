@@ -245,6 +245,13 @@ public final class ProcessMonitor {
         guard run == self.run, let listed = ProcessProbe.list() else { return }
         let now = ProcessInfo.processInfo.systemUptime
 
+        // Asked on every sample and never kept: an app can show or hide its Dock icon while
+        // it runs (this one does), so a remembered answer would go stale.
+        var dockApps = Set<Int>()
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            dockApps.insert(Int(app.processIdentifier))
+        }
+
         var names: [ProcessIdentity: Named] = [:]
         names.reserveCapacity(listed.count)
         var processes: [NativeProcess] = []
@@ -276,10 +283,12 @@ public final class ProcessMonitor {
             processes.append(NativeProcess(
                 identity: identity,
                 ppid: item.ppid,
+                uid: item.uid,
                 user: user,
                 comm: item.comm,
                 name: named.name,
                 path: named.path,
+                isApp: dockApps.contains(item.pid),
                 usage: ProcessProbe.usage(pid: item.pid)
             ))
         }

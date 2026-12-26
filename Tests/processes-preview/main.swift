@@ -152,6 +152,25 @@ func sample(seconds: TimeInterval) {
         check(false, "this program is in its own list")
     }
 
+    // The filter, on the real list.
+    let me = UInt32(getuid())
+    func shown(_ scope: ProcessScope) -> [ProcessEntry] {
+        return ProcessTable.arrange(latest, scope: scope, currentUID: me, search: "", by: .name, ascending: true)
+    }
+    let mineRows = shown(.mine), appRows = shown(.apps), systemRows = shown(.system)
+    let neither = latest.count - mineRows.count - systemRows.count
+    print("\nFilter: \(latest.count) all, \(mineRows.count) mine, \(appRows.count) apps, \(systemRows.count) system, \(neither) in neither (other people's)")
+    print("Apps: " + appRows.map { $0.name }.joined(separator: ", "))
+    check(mineRows.contains { $0.pid == Int(getpid()) }, "Mine holds this program")
+    check(mineRows.allSatisfy { $0.user == NSUserName() }, "Mine holds only \(NSUserName())'s processes")
+    check(systemRows.contains { $0.pid == 1 } && systemRows.contains { $0.pid == 0 }, "System holds launchd and kernel_task")
+    check(systemRows.contains { $0.name == "WindowServer" }, "System holds WindowServer, which runs as its own account")
+    check(Set(mineRows.map { $0.pid }).isDisjoint(with: systemRows.map { $0.pid }), "no process is in both Mine and System")
+    check(appRows.contains { $0.name == "Finder" }, "Apps holds Finder")
+    check(!appRows.isEmpty && appRows.count < mineRows.count / 4, "Apps is a short list (\(appRows.count)), not every process with an app bundle")
+    check(!appRows.contains { $0.name.contains("Helper") }, "no helper process counts as an app")
+    check(neither >= 0 && neither < 20, "almost every process is Mine or System (\(neither) are neither)")
+
     if let firstFromTop {
         print(String(format: "NOTE  top's first figures arrived after %.1f s", firstFromTop))
         let others = latest.filter { !$0.memoryIsExact }
@@ -232,6 +251,51 @@ func lifecycle() {
     monitor.stop()
     spin(3, until: { topChildren().isEmpty })
     check(topChildren().isEmpty, "the last stop leaves no top behind")
+
+    // The remembered filter, kept in memory: nothing is written to anyone's settings.
+    final class MemoryStore: ProcessFilterStore {
+        var savedProcessFilter: String?
+    }
+    do {
+        let store = MemoryStore()
+        let me = UInt32(getuid())
+        let apps = latest.filter { $0.isApp }.map { $0.pid }.sorted()
+        let system = latest.filter { ProcessScope.system.includes($0, currentUID: me) }.count
+
+        let first = ProcessListViewController(store: store)
+        check(first.scope == .all, "with nothing remembered the filter is All")
+        first.show(latest)
+        check(first.visiblePIDs.count == latest.count, "All shows every row (\(latest.count))")
+        first.setScope(.apps)
+        check(first.visiblePIDs.sorted() == apps && !apps.isEmpty, "Apps shows the Dock apps (\(apps.count))")
+
+        let second = ProcessListViewController(store: store)
+        check(second.scope == .apps, "a new window opens on the remembered filter")
+        second.show(latest)
+        check(second.visiblePIDs.sorted() == apps, "and its rows are filtered from the first sample")
+        second.setScope(.system)
+        check(second.visiblePIDs.count == system && system > 0, "System shows the system accounts' rows (\(system))")
+
+        // Selecting, then filtering the selection away, must disarm it.
+        if let mine = latest.first(where: { $0.uid == me && $0.pid > 1 }) {
+            second.setScope(.mine)
+            second.select(pid: mine.pid)
+            second.setScope(.system)
+            second.setScope(.mine)
+            check(!second.visiblePIDs.isEmpty, "Mine shows rows again after a round trip")
+        }
+
+        check(store.savedProcessFilter == ProcessScope.mine.rawValue, "the store holds the last filter chosen (\(store.savedProcessFilter ?? "nothing"))")
+        store.savedProcessFilter = "a filter no build knows"
+        let third = ProcessListViewController(store: store)
+        check(third.scope == .all, "an unreadable remembered filter falls back to All")
+        third.show(latest)
+        check(third.visiblePIDs.count == latest.count, "and shows every row")
+
+        let none = ProcessListViewController(store: nil)
+        none.setScope(.mine)
+        check(ProcessListViewController(store: nil).scope == .all, "with no store nothing is remembered")
+    }
 }
 
 // MARK: - render
@@ -268,7 +332,7 @@ func render(folder: String, wait: TimeInterval) {
     check(latest.count > 50, "sampled \(latest.count) processes")
 
     // The window is never put on screen: its own monitor is never started.
-    let window = ProcessesWindow(monitor: ProcessMonitor())
+    let window = ProcessesWindow(monitor: ProcessMonitor(), store: nil)
     window.appearance = NSAppearance(named: .aqua)
     window.list.show(latest)
     write(window, directory.appendingPathComponent("processes-light.png"))
@@ -285,6 +349,17 @@ func render(folder: String, wait: TimeInterval) {
 
     window.list.setSearch("no process has this name")
     write(window, directory.appendingPathComponent("processes-search-empty.png"))
+
+    window.list.setSearch("")
+    window.list.setScope(.apps)
+    write(window, directory.appendingPathComponent("processes-filter-apps.png"))
+    window.list.setScope(.system)
+    write(window, directory.appendingPathComponent("processes-filter-system.png"))
+    window.list.setScope(.mine)
+    window.appearance = NSAppearance(named: .darkAqua)
+    write(window, directory.appendingPathComponent("processes-filter-mine-dark.png"))
+    window.appearance = NSAppearance(named: .aqua)
+    window.list.setScope(.all)
 
     window.list.clear()
     write(window, directory.appendingPathComponent("processes-loading.png"))

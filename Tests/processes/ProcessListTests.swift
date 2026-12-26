@@ -203,14 +203,16 @@ final class LineSplitterTests: StopAtFirstFailure {
     }
 }
 
-private func native(_ pid: Int, start: Int64 = 1, comm: String = "proc", user: String = "josh", cpuNanos: UInt64? = nil, footprint: UInt64 = 0, threads: Int? = 1) -> NativeProcess {
+private func native(_ pid: Int, start: Int64 = 1, comm: String = "proc", user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpuNanos: UInt64? = nil, footprint: UInt64 = 0, threads: Int? = 1) -> NativeProcess {
     return NativeProcess(
         identity: ProcessIdentity(pid: pid, startMicros: start),
         ppid: 1,
+        uid: uid,
         user: user,
         comm: comm,
         name: comm,
         path: nil,
+        isApp: isApp,
         usage: cpuNanos.map { NativeProcess.Usage(footprint: footprint, cpuNanos: $0, threads: threads) }
     )
 }
@@ -300,6 +302,13 @@ final class ProcessMergerTests: StopAtFirstFailure {
         XCTAssertEqual(shorter[0].cpu, 22.1)
     }
 
+    func testOwnerAndAppFlagAreCarriedToTheRow() {
+        var merger = ProcessMerger()
+        let entries = merger.merge([native(10, uid: 501, isApp: true), native(11, user: "root", uid: 0)], at: 100, top: nil)
+        XCTAssertEqual(entries.map { $0.uid }, [501, 0])
+        XCTAssertEqual(entries.map { $0.isApp }, [true, false])
+    }
+
     func testWithNoTopFrameAnUnreadableProcessHasNoFigures() {
         var merger = ProcessMerger()
         let entries = merger.merge([native(680, comm: "WindowServer", user: "_windowserver")], at: 100, top: nil)
@@ -311,8 +320,8 @@ final class ProcessMergerTests: StopAtFirstFailure {
     }
 }
 
-private func entry(_ pid: Int, _ name: String, user: String = "josh", cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil) -> ProcessEntry {
-    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: 1, user: user, name: name, path: path, cpu: cpu, memory: memory, memoryIsExact: true, threads: nil, cpuTime: nil)
+private func entry(_ pid: Int, _ name: String, user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil) -> ProcessEntry {
+    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: 1, uid: uid, user: user, name: name, path: path, isApp: isApp, cpu: cpu, memory: memory, memoryIsExact: true, threads: nil, cpuTime: nil)
 }
 
 final class ProcessTableTests: StopAtFirstFailure {
@@ -382,6 +391,91 @@ final class ProcessTableTests: StopAtFirstFailure {
 
     func testBlankSearchShowsEverything() {
         XCTAssertEqual(self.pids("   ", by: .pid, ascending: true), [10, 20, 30, 40, 50])
+    }
+}
+
+final class ProcessScopeTests: StopAtFirstFailure {
+    private let me: UInt32 = 501
+    private let nobody: UInt32 = 4_294_967_294
+
+    private lazy var list = [
+        entry(1, "launchd", user: "root", uid: 0),
+        entry(680, "WindowServer", user: "_windowserver", uid: 88, cpu: 20),
+        entry(700, "last system account", user: "_last", uid: 499),
+        entry(710, "runs as nobody", user: "nobody", uid: self.nobody),
+        entry(900, "Finder", uid: 501, isApp: true, cpu: 1),
+        entry(901, "Code", uid: 501, isApp: true, cpu: 30),
+        entry(902, "Code Helper (Renderer)", uid: 501, cpu: 50),
+        entry(903, "bun", uid: 501, cpu: 5),
+        entry(950, "someone else's shell", user: "guest", uid: 502),
+        entry(951, "first ordinary account", user: "admin", uid: 500),
+        entry(960, "an installer's service", user: "_BGMXPCHelper", uid: 502)
+    ]
+
+    private func pids(_ scope: ProcessScope, search: String = "", by column: ProcessColumn = .pid, ascending: Bool = true) -> [Int] {
+        return ProcessTable.arrange(self.list, scope: scope, currentUID: self.me, search: search, by: column, ascending: ascending).map { $0.pid }
+    }
+
+    func testAllShowsEverything() {
+        XCTAssertEqual(self.pids(.all).count, self.list.count)
+    }
+
+    func testMineIsWhatThisUserOwns() {
+        XCTAssertEqual(self.pids(.mine), [900, 901, 902, 903])
+    }
+
+    func testMineFollowsTheCurrentUser() {
+        let guest = ProcessTable.arrange(self.list, scope: .mine, currentUID: 502, search: "", by: .pid, ascending: true)
+        XCTAssertEqual(guest.map { $0.pid }, [950])
+    }
+
+    func testAppsAreDockAppsOnly() {
+        XCTAssertEqual(self.pids(.apps), [900, 901], "a helper inside an app is not an app")
+    }
+
+    func testSystemIsTheAccountsMacOSRunsAs() {
+        XCTAssertEqual(self.pids(.system), [1, 680, 700, 710, 960])
+    }
+
+    func testSystemStopsWhereOrdinaryAccountsStart() {
+        // macOS gives people uid 500 and up. Account 499 is the last one it keeps for itself.
+        XCTAssertTrue(ProcessScope.system.includes(self.list[2], currentUID: self.me))
+        XCTAssertFalse(ProcessScope.system.includes(self.list[9], currentUID: self.me))
+    }
+
+    func testNobodyIsASystemAccountDespiteItsHugeUid() {
+        XCTAssertTrue(ProcessScope.system.includes(self.list[3], currentUID: self.me))
+        XCTAssertFalse(ProcessScope.mine.includes(self.list[3], currentUID: self.me))
+    }
+
+    func testAServiceAccountAboveFiveHundredIsSystem() {
+        // Real case: Background Music installs _BGMXPCHelper as uid 502, beside the people.
+        XCTAssertTrue(ProcessScope.system.includes(self.list[10], currentUID: self.me))
+        XCTAssertFalse(ProcessScope.system.includes(self.list[8], currentUID: self.me), "a person with the same uid range is not")
+    }
+
+    func testAnotherPersonsProcessIsNeitherMineNorSystem() {
+        XCTAssertFalse(self.pids(.mine).contains(950))
+        XCTAssertFalse(self.pids(.system).contains(950))
+        XCTAssertTrue(self.pids(.all).contains(950))
+    }
+
+    func testNoProcessIsBothMineAndSystem() {
+        XCTAssertTrue(Set(self.pids(.mine)).isDisjoint(with: self.pids(.system)))
+    }
+
+    func testSearchNarrowsInsideTheFilter() {
+        XCTAssertEqual(self.pids(.mine, search: "code"), [901, 902])
+        XCTAssertEqual(self.pids(.apps, search: "code"), [901])
+        XCTAssertEqual(self.pids(.system, search: "code"), [])
+    }
+
+    func testSortStillAppliesInsideTheFilter() {
+        XCTAssertEqual(self.pids(.mine, by: .cpu, ascending: false), [902, 901, 903, 900])
+    }
+
+    func testFilterDefaultsToAll() {
+        XCTAssertEqual(ProcessTable.arrange(self.list, search: "", by: .pid, ascending: true).count, self.list.count)
     }
 }
 

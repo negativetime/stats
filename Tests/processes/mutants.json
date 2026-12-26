@@ -88,5 +88,53 @@
     "file": "Kit/processes/ProcessList.swift",
     "old": "guard let range = path.range(of: \".app/\") else { return nil }",
     "new": "guard let range = path.range(of: \".app/\", options: .backwards) else { return nil }"
+  },
+  {
+    "name": "Mine shows everyone else's",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "case .mine: return entry.uid == currentUID",
+    "new": "case .mine: return entry.uid != currentUID"
+  },
+  {
+    "name": "Apps lets every process through",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "case .apps: return entry.isApp",
+    "new": "case .apps: return true"
+  },
+  {
+    "name": "System reaches the first ordinary account",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "entry.uid < ProcessScope.firstOrdinaryUID ||",
+    "new": "entry.uid <= ProcessScope.firstOrdinaryUID ||"
+  },
+  {
+    "name": "nobody is not counted as a system account",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": " || entry.uid == ProcessScope.nobody ||",
+    "new": " ||"
+  },
+  {
+    "name": "a search switches the filter off",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "scope.includes($0, currentUID: currentUID) && (tokens.isEmpty || ProcessTable.matches($0, tokens: tokens))",
+    "new": "(tokens.isEmpty ? scope.includes($0, currentUID: currentUID) : ProcessTable.matches($0, tokens: tokens))"
+  },
+  {
+    "name": "the owner is not carried to the row",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "uid: process.uid,",
+    "new": "uid: 0,"
+  },
+  {
+    "name": "the app flag is not carried to the row",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "isApp: process.isApp,",
+    "new": "isApp: false,"
+  },
+  {
+    "name": "a service account above 500 is not System",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": " || entry.user.hasPrefix(\"_\")",
+    "new": ""
   }
 ]

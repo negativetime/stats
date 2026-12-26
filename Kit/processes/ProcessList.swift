@@ -242,21 +242,28 @@ public struct NativeProcess: Equatable {
 
     public let identity: ProcessIdentity
     public let ppid: Int
+    /// The account that owns the process.
+    public let uid: UInt32
     public let user: String
     /// The kernel's short name for the process, 16 characters at most.
     public let comm: String
     public let name: String
     public let path: String?
+    /// True for an app that shows in the Dock. Read fresh on every sample: an app can
+    /// take its Dock icon away while it runs.
+    public let isApp: Bool
     /// nil when macOS will not let this user read the process: it belongs to someone else.
     public let usage: Usage?
 
-    public init(identity: ProcessIdentity, ppid: Int, user: String, comm: String, name: String, path: String?, usage: Usage?) {
+    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, comm: String, name: String, path: String?, isApp: Bool, usage: Usage?) {
         self.identity = identity
         self.ppid = ppid
+        self.uid = uid
         self.user = user
         self.comm = comm
         self.name = name
         self.path = path
+        self.isApp = isApp
         self.usage = usage
     }
 }
@@ -265,9 +272,12 @@ public struct NativeProcess: Equatable {
 public struct ProcessEntry: Equatable {
     public let identity: ProcessIdentity
     public let ppid: Int
+    public let uid: UInt32
     public let user: String
     public let name: String
     public let path: String?
+    /// True for an app that shows in the Dock.
+    public let isApp: Bool
     /// Percent of one core. nil until two samples exist, or when nothing can read the process.
     public let cpu: Double?
     public let memory: UInt64?
@@ -278,12 +288,14 @@ public struct ProcessEntry: Equatable {
 
     public var pid: Int { self.identity.pid }
 
-    public init(identity: ProcessIdentity, ppid: Int, user: String, name: String, path: String?, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?) {
+    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, name: String, path: String?, isApp: Bool, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?) {
         self.identity = identity
         self.ppid = ppid
+        self.uid = uid
         self.user = user
         self.name = name
         self.path = path
+        self.isApp = isApp
         self.cpu = cpu
         self.memory = memory
         self.memoryIsExact = memoryIsExact
@@ -338,9 +350,11 @@ public struct ProcessMerger {
             entries.append(ProcessEntry(
                 identity: process.identity,
                 ppid: process.ppid,
+                uid: process.uid,
                 user: process.user,
                 name: process.name,
                 path: process.path,
+                isApp: process.isApp,
                 cpu: cpu,
                 memory: memory,
                 memoryIsExact: exact,
@@ -361,17 +375,39 @@ public struct ProcessMerger {
     }
 }
 
+/// Which processes the list shows.
+public enum ProcessScope: String, CaseIterable {
+    case all, mine, apps, system
+
+    /// System means an account that is not a person's. macOS keeps the accounts below 500
+    /// for itself (root is 0, WindowServer's is 88) and gives people 500 and up. `nobody` is
+    /// one of its own too, with the highest uid there is. An installer can add a service
+    /// account above 500: those are named with a leading underscore, as macOS names its own
+    /// (measured 2026-12-25: Background Music's _BGMXPCHelper is uid 502).
+    private static let firstOrdinaryUID: UInt32 = 500
+    private static let nobody: UInt32 = 4_294_967_294
+
+    public func includes(_ entry: ProcessEntry, currentUID: UInt32) -> Bool {
+        switch self {
+        case .all: return true
+        case .mine: return entry.uid == currentUID
+        case .apps: return entry.isApp
+        case .system: return entry.uid < ProcessScope.firstOrdinaryUID || entry.uid == ProcessScope.nobody || entry.user.hasPrefix("_")
+        }
+    }
+}
+
 public enum ProcessColumn: String, CaseIterable {
     case name, pid, user, cpu, memory, threads, cpuTime
 }
 
 public enum ProcessTable {
-    /// The rows to show: those that match the search, in order. A row with no value in the
-    /// sorted column goes last whichever way the sort runs. Equal rows keep pid order, so the
-    /// list does not shuffle between refreshes.
-    public static func arrange(_ entries: [ProcessEntry], search: String, by column: ProcessColumn, ascending: Bool) -> [ProcessEntry] {
+    /// The rows to show: those inside the filter that also match the search, in order. A row
+    /// with no value in the sorted column goes last whichever way the sort runs. Equal rows
+    /// keep pid order, so the list does not shuffle between refreshes.
+    public static func arrange(_ entries: [ProcessEntry], scope: ProcessScope = .all, currentUID: UInt32 = 0, search: String, by column: ProcessColumn, ascending: Bool) -> [ProcessEntry] {
         let tokens = search.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        let shown = tokens.isEmpty ? entries : entries.filter { ProcessTable.matches($0, tokens: tokens) }
+        let shown = entries.filter { scope.includes($0, currentUID: currentUID) && (tokens.isEmpty || ProcessTable.matches($0, tokens: tokens)) }
 
         return shown.sorted { a, b in
             switch ProcessTable.compare(a, b, by: column) {

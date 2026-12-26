@@ -12,17 +12,32 @@
 import AppKit
 import UniformTypeIdentifiers
 
+/// Where the chosen filter is remembered between windows. The app uses its settings; a
+/// test hands in a store of its own, so it never writes to anyone's settings.
+public protocol ProcessFilterStore: AnyObject {
+    var savedProcessFilter: String? { get set }
+}
+
+extension UserDefaults: ProcessFilterStore {
+    public var savedProcessFilter: String? {
+        get { self.string(forKey: "Processes_scope") }
+        set { self.set(newValue, forKey: "Processes_scope") }
+    }
+}
+
 public final class ProcessesWindow: NSWindow, NSWindowDelegate {
     private static let frameName = "com.langberg.Stats.Processes.WindowFrame"
     private static let size = NSSize(width: 780, height: 540)
 
     public var onClose: (() -> Void)?
-    public let list = ProcessListViewController()
+    public let list: ProcessListViewController
 
     private let monitor: ProcessMonitor
 
-    public init(monitor: ProcessMonitor = ProcessMonitor()) {
+    /// - Parameter store: where the chosen filter is remembered. nil remembers nothing.
+    public init(monitor: ProcessMonitor = ProcessMonitor(), store: ProcessFilterStore? = UserDefaults.standard) {
         self.monitor = monitor
+        self.list = ProcessListViewController(store: store)
 
         super.init(
             contentRect: NSRect(origin: .zero, size: ProcessesWindow.size),
@@ -34,7 +49,7 @@ public final class ProcessesWindow: NSWindow, NSWindowDelegate {
         self.title = NSLocalizedString("Processes", comment: "")
         self.contentViewController = self.list
         self.setContentSize(ProcessesWindow.size)
-        self.minSize = NSSize(width: 580, height: 320)
+        self.minSize = NSSize(width: 640, height: 320)
         self.isReleasedWhenClosed = false
         self.delegate = self
         self.setFrameAutosaveName(ProcessesWindow.frameName)
@@ -101,7 +116,23 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
     /// Replaced in tests. Returns what happened to the request.
     var quit: (ProcessIdentity, Bool) -> ProcessSignal.Outcome = ProcessSignal.quit
 
+    /// The filter in force: all, mine, apps or system.
+    public private(set) var scope: ProcessScope = .all
+    /// The pids of the rows on show, in order.
+    public var visiblePIDs: [Int] { self.rows.map { $0.pid } }
+
+    private static let scopes: [(scope: ProcessScope, title: String, help: String)] = [
+        (.all, "All", "Every process on this Mac"),
+        (.mine, "Mine", "Processes you own"),
+        (.apps, "Apps", "Apps that show in the Dock"),
+        (.system, "System", "Processes that run under system and service accounts, such as root")
+    ]
+
+    private let store: ProcessFilterStore?
+    private let currentUID = UInt32(getuid())
+
     private let searchField = NSSearchField()
+    private let scopeControl = NSSegmentedControl()
     private let countLabel = NSTextField(labelWithString: "")
     private let tableView = NSTableView()
     private let quitButton = NSButton()
@@ -139,6 +170,20 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         .cpuTime: (72, 84)
     ]
 
+    /// - Parameter store: where the chosen filter is remembered. nil remembers nothing.
+    public init(store: ProcessFilterStore? = UserDefaults.standard) {
+        self.store = store
+        super.init(nibName: nil, bundle: nil)
+        // A value this build does not know (an older or newer build wrote it) means All.
+        if let saved = store?.savedProcessFilter, let scope = ProcessScope(rawValue: saved) {
+            self.scope = scope
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     // MARK: - view
 
     public override func loadView() {
@@ -151,6 +196,18 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         self.searchField.sendsWholeSearchString = false
         self.searchField.target = self
         self.searchField.action = #selector(self.searchChanged)
+
+        self.scopeControl.translatesAutoresizingMaskIntoConstraints = false
+        self.scopeControl.segmentCount = ProcessListViewController.scopes.count
+        self.scopeControl.trackingMode = .selectOne
+        for (index, item) in ProcessListViewController.scopes.enumerated() {
+            self.scopeControl.setLabel(NSLocalizedString(item.title, comment: ""), forSegment: index)
+            self.scopeControl.setToolTip(NSLocalizedString(item.help, comment: ""), forSegment: index)
+        }
+        self.scopeControl.selectedSegment = ProcessListViewController.scopes.firstIndex(where: { $0.scope == self.scope }) ?? 0
+        self.scopeControl.target = self
+        self.scopeControl.action = #selector(self.scopeChanged)
+        self.scopeControl.setAccessibilityLabel(NSLocalizedString("Show", comment: ""))
 
         self.countLabel.translatesAutoresizingMaskIntoConstraints = false
         self.countLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -198,15 +255,18 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         line.translatesAutoresizingMaskIntoConstraints = false
         line.boxType = .separator
 
-        [self.searchField, self.countLabel, scrollView, line, self.quitButton].forEach { root.addSubview($0) }
+        [self.searchField, self.scopeControl, self.countLabel, scrollView, line, self.quitButton].forEach { root.addSubview($0) }
 
         NSLayoutConstraint.activate([
             self.searchField.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
             self.searchField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            self.searchField.widthAnchor.constraint(equalToConstant: 260),
+            self.searchField.widthAnchor.constraint(equalToConstant: 220),
+
+            self.scopeControl.centerYAnchor.constraint(equalTo: self.searchField.centerYAnchor),
+            self.scopeControl.leadingAnchor.constraint(equalTo: self.searchField.trailingAnchor, constant: 12),
 
             self.countLabel.centerYAnchor.constraint(equalTo: self.searchField.centerYAnchor),
-            self.countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: self.searchField.trailingAnchor, constant: 12),
+            self.countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: self.scopeControl.trailingAnchor, constant: 12),
             self.countLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
 
             scrollView.topAnchor.constraint(equalTo: self.searchField.bottomAnchor, constant: 12),
@@ -235,7 +295,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
             self.tableView.sizeToFit()
         }
     }
-    
+
     public override func viewDidAppear() {
         super.viewDidAppear()
         self.view.window?.makeFirstResponder(self.tableView)
@@ -298,6 +358,25 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         self.rearrange()
     }
 
+    /// Changes the filter, as a click on the control does, and remembers it.
+    public func setScope(_ scope: ProcessScope) {
+        _ = self.view
+        self.scopeControl.selectedSegment = ProcessListViewController.scopes.firstIndex(where: { $0.scope == scope }) ?? 0
+        self.apply(scope)
+    }
+
+    private func apply(_ scope: ProcessScope) {
+        self.scope = scope
+        self.store?.savedProcessFilter = scope.rawValue
+        self.rearrange()
+    }
+
+    @objc private func scopeChanged() {
+        let index = self.scopeControl.selectedSegment
+        guard ProcessListViewController.scopes.indices.contains(index) else { return }
+        self.apply(ProcessListViewController.scopes[index].scope)
+    }
+
     public func select(pid: Int) {
         _ = self.view    // loads it; loadViewIfNeeded() needs macOS 14
         self.selected = self.rows.first(where: { $0.pid == pid })?.identity
@@ -318,14 +397,21 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
 
     private func rearrange() {
         let sorting = self.sorting
-        self.rows = ProcessTable.arrange(self.all, search: self.searchField.stringValue, by: sorting.column, ascending: sorting.ascending)
+        self.rows = ProcessTable.arrange(
+            self.all,
+            scope: self.scope,
+            currentUID: self.currentUID,
+            search: self.searchField.stringValue,
+            by: sorting.column,
+            ascending: sorting.ascending
+        )
 
         self.restoringSelection = true
         self.tableView.reloadData()
         if let selected = self.selected, let row = self.rows.firstIndex(where: { $0.identity == selected }) {
             self.tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         } else {
-            // Gone, or hidden by the search. A hidden process must not stay armed for Quit.
+            // Gone, or hidden by the search or the filter. A hidden process must not stay armed for Quit.
             self.tableView.deselectAll(nil)
             self.selected = nil
         }
