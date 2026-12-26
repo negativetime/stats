@@ -356,6 +356,16 @@ final class ProcessMergerTests: StopAtFirstFailure {
         XCTAssertEqual(second[0].networkRate ?? -1, 12_000, accuracy: 0.001, "the column shows received and sent together")
     }
 
+    func testAFirstNetworkReadingIsNotARate() {
+        // nettop gave nothing last time (it failed or timed out), so there is no earlier count:
+        // dividing the process's whole total by two seconds would show a spike that never was.
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 100, top: nil, network: nil)
+        let entries = merger.merge([native(10, comm: "curl", cpuNanos: 0)], at: 102, top: nil, network: [10: NettopRow(name: "curl", bytesIn: 1 << 30, bytesOut: 1 << 20)])
+        XCTAssertNil(entries[0].networkInRate)
+        XCTAssertNil(entries[0].networkRate)
+    }
+
     func testAProcessNettopDoesNotListHasNoTraffic() {
         var merger = ProcessMerger()
         let entries = merger.merge([native(10, cpuNanos: 0)], at: 100, top: nil, network: [:])
