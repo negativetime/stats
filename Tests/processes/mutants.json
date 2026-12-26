@@ -172,5 +172,23 @@
     "file": "Kit/processes/ProcessList.swift",
     "old": "case .disk: return ProcessTable.orderOptional(a.diskRate, b.diskRate)",
     "new": "case .disk: return ProcessTable.orderOptional(a.cpu, b.cpu)"
+  },
+  {
+    "name": "Caps Lock stops ⌘Q",
+    "file": "Kit/processes/ProcessesWindow.swift",
+    "old": "event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command",
+    "new": "event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command"
+  },
+  {
+    "name": "⌘ with other modifiers still quits",
+    "file": "Kit/processes/ProcessesWindow.swift",
+    "old": "event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command",
+    "new": "event.modifierFlags.contains(.command)"
+  },
+  {
+    "name": "the key's place counts, not the letter",
+    "file": "Kit/processes/ProcessesWindow.swift",
+    "old": "return event.charactersIgnoringModifiers?.lowercased()",
+    "new": "return event.keyCode == 12 ? \"q\" : event.charactersIgnoringModifiers?.lowercased()"
   }
 ]

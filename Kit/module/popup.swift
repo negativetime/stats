@@ -125,6 +125,15 @@ open class PopupWrapper: NSStackView, Popup_p {
 
 public class PopupWindow: NSPanel, NSWindowDelegate {
     private let viewController: PopupViewController
+    
+    /// Fork: ⌘Q quits. The app has no menu bar to carry the shortcut, so a popup takes it.
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isQuitShortcut(event) {
+            NSApp.terminate(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
     internal var locked: Bool = false {
         didSet {
             self.viewController.setCloseButton(self.locked)
@@ -477,45 +486,31 @@ internal class HeaderView: NSStackView {
         settings.toolTip = localizedString("Open module")
         settings.focusRingType = .none
         
-        // Fork: a button for the full process list, on the popups that are about processes.
-        // An empty view of the same width sits on the other side, so the title stays centered.
-        var processesWidth: CGFloat = 0
-        var processesButton: NSButton?
-        var processesBalance: NSView?
+        // Fork: two more buttons, one on each side so the title stays centered. Left: the full
+        // process list, on popups about processes (others get an empty view of its width).
+        // Right: Quit. Upstream's only way to quit was an icon at the foot of the Settings
+        // sidebar, and ⌘Q there only closed the window: Josh could not find a way (2026-12-26).
+        let quit = self.headerButton(symbol: "power", tooltip: localizedString("Quit Stats"), action: #selector(self.quitApp))
+        let sideWidth = quit.intrinsicContentSize.width
+        let left: NSView
         if module != .clock && module != .remote {
-            let processes = NSButtonWithPadding()
-            processes.frame = CGRect(x: 0, y: 0, width: 24, height: self.frame.height)
-            processes.horizontalPadding = processes.frame.height - 24
-            processes.bezelStyle = .regularSquare
-            processes.translatesAutoresizingMaskIntoConstraints = false
-            processes.imageScaling = .scaleNone
-            processes.image = iconFromSymbol(name: "list.bullet", scale: .large)
-            processes.contentTintColor = .lightGray
-            processes.isBordered = false
-            processes.action = #selector(self.openProcesses)
-            processes.target = self
-            processes.toolTip = localizedString("All processes")
-            processes.setAccessibilityLabel(localizedString("All processes"))
-            processes.focusRingType = .none
-
+            left = self.headerButton(symbol: "list.bullet", tooltip: localizedString("All processes"), action: #selector(self.openProcesses))
+        } else {
             let balance = NSView()
             balance.translatesAutoresizingMaskIntoConstraints = false
-            processesWidth = processes.intrinsicContentSize.width
-            balance.widthAnchor.constraint(equalToConstant: processesWidth).isActive = true
-
-            processesButton = processes
-            processesBalance = balance
+            balance.widthAnchor.constraint(equalToConstant: sideWidth).isActive = true
+            left = balance
         }
-
+        
         self.addArrangedSubview(activity)
-        if let processesButton { self.addArrangedSubview(processesButton) }
+        self.addArrangedSubview(left)
         self.addArrangedSubview(title)
-        if let processesBalance { self.addArrangedSubview(processesBalance) }
+        self.addArrangedSubview(quit)
         self.addArrangedSubview(settings)
-
+        
         NSLayoutConstraint.activate([
             title.widthAnchor.constraint(
-                equalToConstant: self.frame.width - activity.intrinsicContentSize.width - settings.intrinsicContentSize.width - processesWidth * 2
+                equalToConstant: self.frame.width - activity.intrinsicContentSize.width - settings.intrinsicContentSize.width - sideWidth * 2
             )
         ])
     }
@@ -588,6 +583,29 @@ internal class HeaderView: NSStackView {
         }
         (self.window as? PopupWindow)?.dismissIfUnlocked()
         NSWorkspace.shared.open([], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+    
+    /// A header icon button, drawn like upstream's settings button.
+    private func headerButton(symbol: String, tooltip: String, action: Selector) -> NSButtonWithPadding {
+        let button = NSButtonWithPadding()
+        button.frame = CGRect(x: 0, y: 0, width: 24, height: self.frame.height)
+        button.horizontalPadding = self.frame.height - 24
+        button.bezelStyle = .regularSquare
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.imageScaling = .scaleNone
+        button.image = iconFromSymbol(name: symbol, scale: .large)
+        button.contentTintColor = .lightGray
+        button.isBordered = false
+        button.action = action
+        button.target = self
+        button.toolTip = tooltip
+        button.setAccessibilityLabel(tooltip)
+        button.focusRingType = .none
+        return button
+    }
+    
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
     }
     
     @objc func openProcesses() {

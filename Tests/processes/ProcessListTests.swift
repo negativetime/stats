@@ -11,6 +11,7 @@
 //
 
 import XCTest
+import AppKit
 import Kit
 
 private let columns = "PID    PPID  USER                  %CPU MEM    #TH    STATE    TIME     COMMAND         "
@@ -525,6 +526,43 @@ final class ProcessScopeTests: StopAtFirstFailure {
 
     func testFilterDefaultsToAll() {
         XCTAssertEqual(ProcessTable.arrange(self.list, search: "", by: .pid, ascending: true).count, self.list.count)
+    }
+}
+
+private func key(_ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags, type: NSEvent.EventType = .keyDown) -> NSEvent {
+    return NSEvent.keyEvent(
+        with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+        characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code
+    )!
+}
+
+final class QuitShortcutTests: StopAtFirstFailure {
+    func testCommandQQuits() {
+        XCTAssertTrue(isQuitShortcut(key("q", code: 12, .command)))
+    }
+
+    func testCommandQQuitsWithCapsLockOn() {
+        // Caps Lock sends a capital Q and sets its own flag: neither may stop the quit.
+        XCTAssertTrue(isQuitShortcut(key("Q", code: 12, [.command, .capsLock])))
+    }
+
+    func testOtherModifiersDoNotQuit() {
+        XCTAssertFalse(isQuitShortcut(key("q", code: 12, [.command, .shift])), "⌘⇧Q is another shortcut")
+        XCTAssertFalse(isQuitShortcut(key("q", code: 12, [.command, .option])))
+        XCTAssertFalse(isQuitShortcut(key("q", code: 12, [.command, .control])))
+        XCTAssertFalse(isQuitShortcut(key("q", code: 12, [])), "Q alone types a Q")
+    }
+
+    func testTheLetterCountsNotTheKey() {
+        // On a French keyboard the key in Q's place types A, and Q sits where A is (key code 0).
+        XCTAssertFalse(isQuitShortcut(key("a", code: 12, .command)))
+        XCTAssertTrue(isQuitShortcut(key("q", code: 0, .command)))
+    }
+
+    func testOtherLettersAndKeyUpDoNotQuit() {
+        XCTAssertFalse(isQuitShortcut(key("w", code: 13, .command)))
+        XCTAssertFalse(isQuitShortcut(key("q", code: 12, .command, type: .keyUp)))
+        XCTAssertEqual(commandKey(key("W", code: 13, [.command, .capsLock])), "w")
     }
 }
 

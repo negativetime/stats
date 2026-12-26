@@ -140,11 +140,17 @@ class SettingsWindow: NSWindow, NSWindowDelegate, NSToolbarDelegate {
     }
     
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Fork: ⌘Q quits the app, as on every Mac app. Upstream closed the window on ⌘Q, which
+        // left no shortcut to quit at all (Josh, 2026-12-26: "there is no method to quit").
+        if isQuitShortcut(event) {
+            NSApp.terminate(nil)
+            return true
+        }
         if event.type == NSEvent.EventType.keyDown && event.modifierFlags.contains(.command) {
-            if event.keyCode == 12 || event.keyCode == 13 {
+            if event.charactersIgnoringModifiers?.lowercased() == "w" {
                 self.close()
                 return true
-            } else if event.keyCode == 46 {
+            } else if event.charactersIgnoringModifiers?.lowercased() == "m" {
                 self.miniaturize(event)
                 return true
             }

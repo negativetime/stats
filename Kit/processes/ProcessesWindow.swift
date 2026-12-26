@@ -25,6 +25,20 @@ extension UserDefaults: ProcessFilterStore {
     }
 }
 
+/// The letter of a ⌘-shortcut: the key pressed with ⌘ and no other modifier, in lower case.
+/// Read from the letter typed, not the key's place, so ⌘Q is Q on every keyboard layout (key
+/// code 12 is A on a French one). Caps Lock is not a modifier here: with it on, ⌘Q still quits.
+public func commandKey(_ event: NSEvent) -> String? {
+    guard event.type == .keyDown,
+          event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else { return nil }
+    return event.charactersIgnoringModifiers?.lowercased()
+}
+
+/// ⌘Q and nothing else.
+public func isQuitShortcut(_ event: NSEvent) -> Bool {
+    return commandKey(event) == "q"
+}
+
 public final class ProcessesWindow: NSWindow, NSWindowDelegate {
     /// The saved size and place. The ".2" is the layout: a frame saved before the Disk column
     /// was sized for one column fewer, so it is left behind rather than squeezing this one
@@ -100,22 +114,25 @@ public final class ProcessesWindow: NSWindow, NSWindowDelegate {
     }
 
     /// The app has no menu bar, so the shortcuts a menu would carry are handled here:
-    /// Command-W and Command-Q close, Command-M minimizes, Command-F goes to the search field.
+    /// Command-Q quits, Command-W closes, Command-M minimizes, Command-F goes to search.
+    /// Matched by the letter typed, so they hold on every keyboard layout.
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.type == .keyDown, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
-            switch event.keyCode {
-            case 12, 13:
-                self.performClose(nil)
-                return true
-            case 46:
-                self.miniaturize(nil)
-                return true
-            case 3:
-                self.list.focusSearch()
-                return true
-            default:
-                break
-            }
+        if isQuitShortcut(event) {
+            NSApp.terminate(nil)
+            return true
+        }
+        switch commandKey(event) {
+        case "w":
+            self.performClose(nil)
+            return true
+        case "m":
+            self.miniaturize(nil)
+            return true
+        case "f":
+            self.list.focusSearch()
+            return true
+        default:
+            break
         }
         return super.performKeyEquivalent(with: event)
     }
