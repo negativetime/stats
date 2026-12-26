@@ -46,6 +46,22 @@ public func isQuitShortcut(_ event: NSEvent) -> Bool {
     return commandKey(event) == "q"
 }
 
+/// Quits after asking, for a Quit button. A click on the popup's power button made the app
+/// vanish with no word, which read as a crash (Josh, 2026-12-26: "seems to have crashed";
+/// the log showed a button's terminate:, no crash). ⌘Q, typed on purpose, quits at once.
+@discardableResult
+public func quitStatsAfterAsking() -> Bool {
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = NSLocalizedString("Quit Stats?", comment: "")
+    alert.informativeText = NSLocalizedString("Its menu bar items go away until you open Stats again.", comment: "")
+    alert.addButton(withTitle: NSLocalizedString("Quit", comment: ""))
+    alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "")).keyEquivalent = "\u{1b}"
+    guard alert.runModal() == .alertFirstButtonReturn else { return false }
+    NSApp.terminate(nil)
+    return true
+}
+
 public final class ProcessesWindow: NSWindow, NSWindowDelegate {
     /// The saved size and place. The ".2" is the layout: a frame saved before the Disk column
     /// was sized for one column fewer, so it is left behind rather than squeezing this one

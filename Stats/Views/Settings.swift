@@ -493,7 +493,8 @@ private class SidebarView: NSStackView {
     }
     
     @objc private func closeApp(_ sender: NSButton) {
-        NSApp.terminate(sender)
+        // Fork: ask first, as the popups' Quit button does.
+        quitStatsAfterAsking()
     }
     
     @objc private func togglePause() {

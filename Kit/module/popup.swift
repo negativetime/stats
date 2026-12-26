@@ -605,7 +605,7 @@ internal class HeaderView: NSStackView {
     }
     
     @objc private func quitApp() {
-        NSApp.terminate(nil)
+        quitStatsAfterAsking()
     }
     
     @objc func openProcesses() {
