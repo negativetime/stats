@@ -197,11 +197,60 @@ func sample(seconds: TimeInterval) {
     check(!appRows.contains { $0.name.contains("Helper") }, "no helper process counts as an app")
     check(neither >= 0 && neither < 20, "almost every process is Mine or System (\(neither) are neither)")
 
+    // Grouping, on the real list.
+    let tree = ProcessTable.arrangeTree(latest, grouped: true, scope: .all, currentUID: me, search: "", by: .cpu, ascending: false)
+    let treePIDs = tree.flatMap { $0.pids }
+    check(treePIDs.count == latest.count && Set(treePIDs).count == latest.count, "grouped, every process is listed exactly once (\(treePIDs.count) of \(latest.count))")
+    let groups: [ProcessGroup] = tree.compactMap { if case .group(let g) = $0 { return g } else { return nil } }
+    print("\nGroups: \(groups.count), holding \(groups.reduce(0) { $0 + $1.members.count }) processes; busiest:")
+    for g in groups.prefix(8) {
+        print(String(format: "  %-24@ %3d processes  cpu %7@  mem %10@", g.name as NSString, g.members.count, ProcessFormat.cpu(g.cpu) as NSString, ProcessFormat.memory(g.memory, exact: g.memoryIsExact) as NSString))
+    }
+    let sumsAgree = groups.allSatisfy { g in
+        let known = g.members.compactMap { $0.cpu }
+        return known.isEmpty ? g.cpu == nil : abs((g.cpu ?? -1) - known.reduce(0, +)) < 0.0001
+    }
+    check(sumsAgree, "each group's CPU is the sum of its members'")
+    let belong = groups.allSatisfy { g in
+        guard let bundle = g.head.bundlePath else { return false }
+        return g.members.allSatisfy { m in
+            m.pid == g.head.pid || (m.path.map { ProcessNaming.appBundlePaths(forExecutable: $0).contains(bundle) || ($0.contains(".xpc/") && m.responsiblePID == g.head.pid) } ?? false)
+        }
+    }
+    check(belong, "every member lives in its app's bundle or is a service macOS started for it")
+    let shells = ["zsh", "bash", "sh", "login", "python3", "Python", "node", "swift-frontend"]
+    let shellInGroup = groups.flatMap { $0.members }.first { shells.contains($0.name) }
+    check(shellInGroup == nil, "no shell or script runner is grouped under an app (\(shellInGroup.map { "\($0.name) \($0.pid)" } ?? "none"))")
+    if let codeGroup = groups.first(where: { $0.head.bundlePath?.hasSuffix("/Visual Studio Code.app") == true }) {
+        check(codeGroup.members.contains { $0.name.hasPrefix("Code Helper") }, "VS Code's helpers are inside VS Code (\(codeGroup.members.count) processes)")
+    }
+    if let chrome = latest.first(where: { $0.bundlePath?.hasSuffix("/Google Chrome.app") == true }) {
+        let chromeGroup = groups.first { $0.head.pid == chrome.pid }
+        let helpers = latest.filter { $0.name.hasPrefix("Google Chrome Helper") }
+        let inside = Set(chromeGroup?.members.map { $0.pid } ?? [])
+        let outside = helpers.filter { !inside.contains($0.pid) }
+        check(outside.isEmpty, "every Chrome helper is inside Chrome (\(helpers.count - outside.count) of \(helpers.count); group holds \(inside.count))")
+    }
+    if let safariGroup = groups.first(where: { $0.head.bundlePath?.hasSuffix("/Safari.app") == true }) {
+        check(safariGroup.members.contains { $0.path?.contains("com.apple.WebKit") == true }, "Safari's web page services are inside Safari (\(safariGroup.members.count) processes)")
+    }
+
     if let firstFromTop {
         print(String(format: "NOTE  top's first figures arrived after %.1f s", firstFromTop))
         let others = latest.filter { !$0.memoryIsExact }
         let filled = others.filter { $0.memory != nil }.count
-        check(Double(filled) >= Double(others.count) * 0.9, "top filled in other users' processes (\(filled) of \(others.count))")
+        let ok = Double(filled) >= Double(others.count) * 0.9
+        check(ok, "top filled in other users' processes (\(filled) of \(others.count))")
+        if !ok {
+            // Name the misses, by program, with how long each has been running.
+            let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
+            let missing = others.filter { $0.memory == nil }
+            let byName = Dictionary(grouping: missing, by: { $0.name }).sorted { $0.value.count > $1.value.count }
+            for (name, rows) in byName.prefix(10) {
+                let ages = rows.map { Int((now - $0.identity.startMicros) / 1_000_000) }.sorted()
+                print("  missing: \(rows.count) x \(name) (\(rows.first?.user ?? "?")), running \(ages.first ?? -1) to \(ages.last ?? -1) s")
+            }
+        }
         check(latest.first(where: { $0.pid == 0 })?.memory != nil, "kernel_task has figures")
     } else {
         print("NOTE  top gave no frame in \(Int(seconds)) s: other users' rows have no figures yet. Run longer to check them.")
@@ -281,6 +330,7 @@ func lifecycle() {
     // The remembered filter, kept in memory: nothing is written to anyone's settings.
     final class MemoryStore: ProcessFilterStore {
         var savedProcessFilter: String?
+        var savedProcessGrouping: Bool?
     }
     do {
         let store = MemoryStore()
@@ -290,13 +340,22 @@ func lifecycle() {
 
         let first = ProcessListViewController(store: store)
         check(first.scope == .all, "with nothing remembered the filter is All")
+        check(first.grouped, "with nothing remembered the list groups")
         first.show(latest)
-        check(first.visiblePIDs.count == latest.count, "All shows every row (\(latest.count))")
+        check(first.shownProcessCount == latest.count, "All, grouped, stands for every process (\(first.shownProcessCount) of \(latest.count))")
+        let grouped = first.visibleGroups
+        let inGroups = grouped.values.flatMap { $0 }
+        check(!grouped.isEmpty, "some apps have helpers grouped under them (\(grouped.count) groups)")
+        check(Set(inGroups).count == inGroups.count && Set(inGroups).isDisjoint(with: first.visiblePIDs.filter { grouped[$0] == nil }), "no process is both in a group and a row of its own")
+        first.setGrouped(false)
+        check(store.savedProcessGrouping == false, "turning grouping off is remembered")
+        check(first.visiblePIDs.count == latest.count, "ungrouped, All shows every process as a row (\(latest.count))")
         first.setScope(.apps)
         check(first.visiblePIDs.sorted() == apps && !apps.isEmpty, "Apps shows the Dock apps (\(apps.count))")
 
         let second = ProcessListViewController(store: store)
         check(second.scope == .apps, "a new window opens on the remembered filter")
+        check(!second.grouped, "and on the remembered grouping")
         second.show(latest)
         check(second.visiblePIDs.sorted() == apps, "and its rows are filtered from the first sample")
         second.setScope(.system)
@@ -320,7 +379,16 @@ func lifecycle() {
 
         let none = ProcessListViewController(store: nil)
         none.setScope(.mine)
+        none.setGrouped(false)
         check(ProcessListViewController(store: nil).scope == .all, "with no store nothing is remembered")
+        check(ProcessListViewController(store: nil).grouped, "with no store the list groups")
+
+        // Grouped, the Apps filter shows each Dock app once, its helpers inside it.
+        let appsGrouped = ProcessListViewController(store: nil)
+        appsGrouped.show(latest)
+        appsGrouped.setScope(.apps)
+        check(appsGrouped.visiblePIDs.sorted() == apps, "grouped, Apps shows each Dock app once (\(appsGrouped.visiblePIDs.count))")
+        check(appsGrouped.shownProcessCount >= apps.count, "with its helpers inside (\(appsGrouped.shownProcessCount) processes)")
     }
 }
 
@@ -377,6 +445,14 @@ func render(folder: String, wait: TimeInterval) {
     write(window, directory.appendingPathComponent("processes-search-empty.png"))
 
     window.list.setSearch("")
+    let busiestGroup = window.list.visibleGroups.keys.compactMap { pid in latest.first { $0.pid == pid } }.first?.pid
+    if let code = latest.first(where: { $0.bundlePath?.hasSuffix("/Visual Studio Code.app") == true })?.pid ?? busiestGroup {
+        window.list.expandGroup(pid: code)
+    }
+    write(window, directory.appendingPathComponent("processes-grouped-open.png"))
+    window.list.setGrouped(false)
+    write(window, directory.appendingPathComponent("processes-ungrouped.png"))
+    window.list.setGrouped(true)
     window.list.setScope(.apps)
     write(window, directory.appendingPathComponent("processes-filter-apps.png"))
     window.list.setScope(.system)

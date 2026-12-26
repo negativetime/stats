@@ -260,8 +260,13 @@ public struct NativeProcess: Equatable {
     public let isApp: Bool
     /// nil when macOS will not let this user read the process: it belongs to someone else.
     public let usage: Usage?
+    /// The process macOS holds responsible for this one. nil for another user's process,
+    /// which macOS will not say.
+    public let responsiblePID: Int?
+    /// The app's bundle when this process is a running app (in the Dock or the menu bar).
+    public let bundlePath: String?
 
-    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, comm: String, name: String, path: String?, isApp: Bool, usage: Usage?) {
+    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, comm: String, name: String, path: String?, isApp: Bool, usage: Usage?, responsiblePID: Int? = nil, bundlePath: String? = nil) {
         self.identity = identity
         self.ppid = ppid
         self.uid = uid
@@ -271,6 +276,8 @@ public struct NativeProcess: Equatable {
         self.path = path
         self.isApp = isApp
         self.usage = usage
+        self.responsiblePID = responsiblePID
+        self.bundlePath = bundlePath
     }
 }
 
@@ -296,6 +303,11 @@ public struct ProcessEntry: Equatable {
     public let diskReadRate: Double?
     public let diskWriteRate: Double?
 
+    /// The process macOS holds responsible for this one (nil for another user's).
+    public let responsiblePID: Int?
+    /// The app's bundle when this process is a running app.
+    public let bundlePath: String?
+
     /// Read and written together: what the Disk column shows. nil unless both are known.
     public var diskRate: Double? {
         guard let read = self.diskReadRate, let write = self.diskWriteRate else { return nil }
@@ -304,7 +316,7 @@ public struct ProcessEntry: Equatable {
 
     public var pid: Int { self.identity.pid }
 
-    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, name: String, path: String?, isApp: Bool, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?, diskReadRate: Double? = nil, diskWriteRate: Double? = nil) {
+    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, name: String, path: String?, isApp: Bool, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?, diskReadRate: Double? = nil, diskWriteRate: Double? = nil, responsiblePID: Int? = nil, bundlePath: String? = nil) {
         self.identity = identity
         self.ppid = ppid
         self.uid = uid
@@ -319,6 +331,79 @@ public struct ProcessEntry: Equatable {
         self.cpuTime = cpuTime
         self.diskReadRate = diskReadRate
         self.diskWriteRate = diskWriteRate
+        self.responsiblePID = responsiblePID
+        self.bundlePath = bundlePath
+    }
+}
+
+/// What a row shows, whether it is one process or an app with its helpers.
+public protocol ProcessRow {
+    var pid: Int { get }
+    var name: String { get }
+    var user: String { get }
+    var cpu: Double? { get }
+    var memory: UInt64? { get }
+    var diskRate: Double? { get }
+    var threads: Int? { get }
+    var cpuTime: Double? { get }
+}
+
+extension ProcessEntry: ProcessRow {}
+
+/// An app and the processes that belong to it, its own included. Its figures are the totals
+/// of its members: of what is known, and nil only when nothing is.
+public struct ProcessGroup: ProcessRow {
+    public let head: ProcessEntry
+    public let members: [ProcessEntry]
+    public let cpu: Double?
+    public let memory: UInt64?
+    public let memoryIsExact: Bool
+    public let diskRate: Double?
+    public let threads: Int?
+    public let cpuTime: Double?
+
+    public var identity: ProcessIdentity { self.head.identity }
+    public var pid: Int { self.head.pid }
+    public var name: String { self.head.name }
+    public var user: String { self.head.user }
+
+    public init(head: ProcessEntry, members: [ProcessEntry]) {
+        self.head = head
+        self.members = members
+        self.cpu = ProcessGroup.total(members.map { $0.cpu })
+        self.memory = ProcessGroup.total(members.map { $0.memory })
+        self.memoryIsExact = members.allSatisfy { $0.memory == nil || $0.memoryIsExact }
+        self.diskRate = ProcessGroup.total(members.map { $0.diskRate })
+        self.threads = ProcessGroup.total(members.map { $0.threads })
+        self.cpuTime = ProcessGroup.total(members.map { $0.cpuTime })
+    }
+
+    private static func total<T: AdditiveArithmetic>(_ values: [T?]) -> T? {
+        let known = values.compactMap { $0 }
+        return known.isEmpty ? nil : known.reduce(.zero, +)
+    }
+}
+
+/// A row of the grouped list.
+public enum ProcessNode {
+    case process(ProcessEntry)
+    case group(ProcessGroup)
+
+    public var row: ProcessRow {
+        switch self {
+        case .process(let entry): return entry
+        case .group(let group): return group
+        }
+    }
+
+    public var pid: Int { self.row.pid }
+
+    /// The processes the row stands for.
+    public var pids: [Int] {
+        switch self {
+        case .process(let entry): return [entry.pid]
+        case .group(let group): return group.members.map { $0.pid }
+        }
     }
 }
 
@@ -389,7 +474,9 @@ public struct ProcessMerger {
                 threads: threads,
                 cpuTime: cpuTime,
                 diskReadRate: diskRead,
-                diskWriteRate: diskWrite
+                diskWriteRate: diskWrite,
+                responsiblePID: process.responsiblePID,
+                bundlePath: process.bundlePath
             ))
         }
 
@@ -445,16 +532,116 @@ public enum ProcessTable {
     public static func arrange(_ entries: [ProcessEntry], scope: ProcessScope = .all, currentUID: UInt32 = 0, search: String, by column: ProcessColumn, ascending: Bool) -> [ProcessEntry] {
         let tokens = search.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         let shown = entries.filter { scope.includes($0, currentUID: currentUID) && (tokens.isEmpty || ProcessTable.matches($0, tokens: tokens)) }
+        return ProcessTable.sorted(shown, by: column, ascending: ascending)
+    }
 
-        return shown.sorted { a, b in
-            switch ProcessTable.compare(a, b, by: column) {
+    /// The rows to show with each app's helpers grouped under it.
+    ///
+    /// A process belongs to a running app (in the Dock or the menu bar) when it lives inside
+    /// that app's bundle, the innermost running app's first, and was started by the app or by
+    /// whatever started the app (macOS records Chrome's helpers against Chrome's launcher), or
+    /// has the app as its parent, or is another user's, which macOS will not say. Inside the bundle alone is not enough:
+    /// Xcode's bundle holds the compilers every build on the Mac runs (measured 2026-12-26:
+    /// 270 processes landed in Xcode's group, a terminal's swift-frontend among them).
+    /// It also belongs when it is a service (an .xpc bundle) macOS started for the app:
+    /// Safari's web pages run in WebKit's service, outside Safari's bundle. A program merely
+    /// run from an app, such as a shell in VS Code's terminal, stays a row of its own: macOS
+    /// calls VS Code responsible for it, but it is not part of VS Code. An app with nothing
+    /// else belonging to it is a plain row.
+    ///
+    /// The filter judges a group by its app, and the group comes whole. A search keeps a group
+    /// whole when it matches the app, else only its matching members, and drops it when none
+    /// match. A group's figures are the totals of the members shown.
+    public static func arrangeTree(_ entries: [ProcessEntry], grouped: Bool = true, scope: ProcessScope = .all, currentUID: UInt32 = 0, search: String, by column: ProcessColumn, ascending: Bool) -> [ProcessNode] {
+        guard grouped else {
+            return ProcessTable.arrange(entries, scope: scope, currentUID: currentUID, search: search, by: column, ascending: ascending).map { .process($0) }
+        }
+        let tokens = search.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+
+        // The heads: running apps. Two running from one bundle: the lower pid heads it.
+        var headByBundle: [String: Int] = [:]
+        var headByPID: [Int: Int] = [:]
+        for (index, entry) in entries.enumerated() {
+            guard let bundle = entry.bundlePath else { continue }
+            if let other = headByBundle[bundle], entries[other].pid < entry.pid { continue }
+            headByBundle[bundle] = index
+        }
+        // A running app nested in another running app's bundle is that app's helper: each of
+        // Chrome's helpers is an app of its own (seen 2026-12-26: Chrome's group held 2 of its 7
+        // processes). A Dock app nested in another, such as Simulator inside Xcode, keeps its own.
+        let bundles = Set(headByBundle.keys)
+        for (bundle, index) in Array(headByBundle) where !entries[index].isApp {
+            if bundles.contains(where: { $0 != bundle && bundle.hasPrefix($0 + "/") }) {
+                headByBundle[bundle] = nil
+            }
+        }
+        for index in headByBundle.values {
+            headByPID[entries[index].pid] = index
+        }
+
+        var members: [Int: [ProcessEntry]] = [:]
+        var loose: [ProcessEntry] = []
+        for (index, entry) in entries.enumerated() {
+            if headByPID[entry.pid] == index {
+                members[index, default: []].append(entry)
+            } else if let head = ProcessTable.head(of: entry, in: entries, headByBundle: headByBundle, headByPID: headByPID) {
+                members[head, default: []].append(entry)
+            } else {
+                loose.append(entry)
+            }
+        }
+
+        var nodes: [ProcessNode] = []
+        for entry in loose where scope.includes(entry, currentUID: currentUID) && (tokens.isEmpty || ProcessTable.matches(entry, tokens: tokens)) {
+            nodes.append(.process(entry))
+        }
+        for (index, all) in members {
+            let head = entries[index]
+            guard scope.includes(head, currentUID: currentUID) else { continue }
+            let shown = tokens.isEmpty || ProcessTable.matches(head, tokens: tokens) ? all : all.filter { ProcessTable.matches($0, tokens: tokens) }
+            if shown.isEmpty { continue }
+            if all.count == 1 {
+                nodes.append(.process(head))
+            } else {
+                nodes.append(.group(ProcessGroup(head: head, members: ProcessTable.sorted(shown, by: column, ascending: ascending))))
+            }
+        }
+        return ProcessTable.sorted(nodes, by: column, ascending: ascending) { $0.row }
+    }
+
+    /// The running app a process belongs to, if any.
+    private static func head(of entry: ProcessEntry, in entries: [ProcessEntry], headByBundle: [String: Int], headByPID: [Int: Int]) -> Int? {
+        guard let path = entry.path else { return nil }
+        for bundle in ProcessNaming.appBundlePaths(forExecutable: path) {
+            guard let index = headByBundle[bundle] else { continue }
+            let head = entries[index]
+            // Started by someone else: not the app's, unless the app is its parent.
+            if let responsible = entry.responsiblePID, responsible != head.pid, responsible != head.responsiblePID, entry.ppid != head.pid {
+                continue
+            }
+            return index
+        }
+        if path.contains(".xpc/"), let responsible = entry.responsiblePID, responsible != entry.pid {
+            return headByPID[responsible]
+        }
+        return nil
+    }
+
+    private static func sorted<T>(_ items: [T], by column: ProcessColumn, ascending: Bool, row: (T) -> ProcessRow) -> [T] {
+        return items.sorted { a, b in
+            let ra = row(a), rb = row(b)
+            switch ProcessTable.compare(ra, rb, by: column) {
             case .first: return true
             case .second: return false
             case .ordered(let result):
-                if result == .orderedSame { return a.pid < b.pid }
+                if result == .orderedSame { return ra.pid < rb.pid }
                 return ascending ? result == .orderedAscending : result == .orderedDescending
             }
         }
+    }
+
+    private static func sorted(_ entries: [ProcessEntry], by column: ProcessColumn, ascending: Bool) -> [ProcessEntry] {
+        return ProcessTable.sorted(entries, by: column, ascending: ascending) { $0 }
     }
 
     public static func matches(_ entry: ProcessEntry, search: String) -> Bool {
@@ -480,7 +667,7 @@ public enum ProcessTable {
         case ordered(ComparisonResult)
     }
 
-    private static func compare(_ a: ProcessEntry, _ b: ProcessEntry, by column: ProcessColumn) -> Order {
+    private static func compare(_ a: ProcessRow, _ b: ProcessRow, by column: ProcessColumn) -> Order {
         switch column {
         case .name: return .ordered(a.name.localizedStandardCompare(b.name))
         case .user: return .ordered(a.user.localizedStandardCompare(b.user))
@@ -565,6 +752,18 @@ public enum ProcessNaming {
     public static func appBundlePath(forExecutable path: String) -> String? {
         guard let range = path.range(of: ".app/") else { return nil }
         return String(path[path.startIndex..<range.lowerBound]) + ".app"
+    }
+
+    /// Every app bundle a program lives inside, innermost first: a helper app nested in an
+    /// app gives its own bundle, then the app's.
+    public static func appBundlePaths(forExecutable path: String) -> [String] {
+        var bundles: [String] = []
+        var searchFrom = path.startIndex
+        while let range = path.range(of: ".app/", range: searchFrom..<path.endIndex) {
+            bundles.append(String(path[path.startIndex..<range.lowerBound]) + ".app")
+            searchFrom = range.upperBound
+        }
+        return bundles.reversed()
     }
 
     /// The app's own name when it has one, else the program's file name, else the kernel's

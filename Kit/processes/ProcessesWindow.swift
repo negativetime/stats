@@ -16,12 +16,19 @@ import UniformTypeIdentifiers
 /// test hands in a store of its own, so it never writes to anyone's settings.
 public protocol ProcessFilterStore: AnyObject {
     var savedProcessFilter: String? { get set }
+    /// nil until chosen: the list then groups.
+    var savedProcessGrouping: Bool? { get set }
 }
 
 extension UserDefaults: ProcessFilterStore {
     public var savedProcessFilter: String? {
         get { self.string(forKey: "Processes_scope") }
         set { self.set(newValue, forKey: "Processes_scope") }
+    }
+
+    public var savedProcessGrouping: Bool? {
+        get { self.object(forKey: "Processes_grouped") as? Bool }
+        set { self.set(newValue, forKey: "Processes_grouped") }
     }
 }
 
@@ -138,14 +145,42 @@ public final class ProcessesWindow: NSWindow, NSWindowDelegate {
     }
 }
 
-public final class ProcessListViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+/// An outline row. NSOutlineView knows rows by object, so one node is kept per process and
+/// per group for as long as it is shown: open groups and the selection survive a refresh.
+final class ProcessOutlineNode: NSObject {
+    enum Key: Hashable {
+        case process(ProcessIdentity)
+        case group(ProcessIdentity)
+    }
+
+    let key: Key
+    var value: ProcessNode
+    var children: [ProcessOutlineNode] = []
+
+    init(key: Key, value: ProcessNode) {
+        self.key = key
+        self.value = value
+    }
+}
+
+public final class ProcessListViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSMenuDelegate {
     /// Replaced in tests. Returns what happened to the request.
     var quit: (ProcessIdentity, Bool) -> ProcessSignal.Outcome = ProcessSignal.quit
 
     /// The filter in force: all, mine, apps or system.
     public private(set) var scope: ProcessScope = .all
-    /// The pids of the rows on show, in order.
-    public var visiblePIDs: [Int] { self.rows.map { $0.pid } }
+    /// Whether helpers are grouped under their app.
+    public private(set) var grouped: Bool = true
+    /// The pids of the top-level rows on show, in order; a group gives its app's pid.
+    public var visiblePIDs: [Int] { self.roots.map { $0.value.pid } }
+    /// How many processes the rows stand for, the ones inside groups included.
+    public private(set) var shownProcessCount: Int = 0
+    /// The groups on show, by their app's pid, with the pids grouped under each.
+    public var visibleGroups: [Int: [Int]] {
+        var groups: [Int: [Int]] = [:]
+        for root in self.roots { if case .group(let group) = root.value { groups[group.pid] = group.members.map { $0.pid } } }
+        return groups
+    }
 
     private static let scopes: [(scope: ProcessScope, title: String, help: String)] = [
         (.all, "All", "Every process on this Mac"),
@@ -159,16 +194,21 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
 
     private let searchField = NSSearchField()
     private let scopeControl = NSSegmentedControl()
+    private let groupButton = NSButton(checkboxWithTitle: NSLocalizedString("Group by app", comment: ""), target: nil, action: nil)
     private let countLabel = NSTextField(labelWithString: "")
-    private let tableView = NSTableView()
+    private let outlineView = NSOutlineView()
     private let quitButton = NSButton()
 
     private var all: [ProcessEntry] = []
-    private var rows: [ProcessEntry] = []
+    private var roots: [ProcessOutlineNode] = []
+    private var nodes: [ProcessOutlineNode.Key: ProcessOutlineNode] = [:]
     private var loaded = false
-    // The selection is a process, never a row number: rows move on every refresh.
-    private var selected: ProcessIdentity?
-    private var restoringSelection = false
+    // The selection is a process or a group, never a row number: rows move on every refresh.
+    private var selected: ProcessOutlineNode.Key?
+    // Groups the user opened, by their app. Kept while the app runs, so a refresh, a new sort
+    // or a search and back leaves them open.
+    private var expandedGroups = Set<ProcessIdentity>()
+    private var rebuilding = false
 
     private var lastUpdate: TimeInterval?
     private var stallTimer: Timer?
@@ -198,7 +238,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         .cpuTime: (72, 84)
     ]
 
-    /// - Parameter store: where the chosen filter is remembered. nil remembers nothing.
+    /// - Parameter store: where the chosen filter and grouping are remembered. nil remembers nothing.
     public init(store: ProcessFilterStore? = UserDefaults.standard) {
         self.store = store
         super.init(nibName: nil, bundle: nil)
@@ -206,6 +246,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         if let saved = store?.savedProcessFilter, let scope = ProcessScope(rawValue: saved) {
             self.scope = scope
         }
+        self.grouped = store?.savedProcessGrouping ?? true
     }
 
     required init?(coder: NSCoder) {
@@ -237,6 +278,12 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         self.scopeControl.action = #selector(self.scopeChanged)
         self.scopeControl.setAccessibilityLabel(NSLocalizedString("Show", comment: ""))
 
+        self.groupButton.translatesAutoresizingMaskIntoConstraints = false
+        self.groupButton.state = self.grouped ? .on : .off
+        self.groupButton.target = self
+        self.groupButton.action = #selector(self.groupingChanged)
+        self.groupButton.toolTip = NSLocalizedString("Show each app's helper processes inside the app, with its totals", comment: "")
+
         self.countLabel.translatesAutoresizingMaskIntoConstraints = false
         self.countLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         self.countLabel.textColor = .secondaryLabelColor
@@ -245,28 +292,33 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         self.countLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         for column in ProcessColumn.allCases {
-            self.tableView.addTableColumn(self.makeColumn(column))
+            let tableColumn = self.makeColumn(column)
+            self.outlineView.addTableColumn(tableColumn)
+            if column == .name {
+                self.outlineView.outlineTableColumn = tableColumn
+            }
         }
-        self.tableView.dataSource = self
-        self.tableView.delegate = self
-        self.tableView.rowHeight = 22
-        self.tableView.style = .fullWidth
-        self.tableView.usesAlternatingRowBackgroundColors = true
-        self.tableView.allowsMultipleSelection = false
-        self.tableView.allowsEmptySelection = true
-        self.tableView.allowsColumnReordering = false
-        self.tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        self.tableView.sortDescriptors = [NSSortDescriptor(key: ProcessColumn.cpu.rawValue, ascending: false)]
-        self.tableView.setAccessibilityLabel(NSLocalizedString("Processes", comment: ""))
+        self.outlineView.dataSource = self
+        self.outlineView.delegate = self
+        self.outlineView.rowHeight = 22
+        self.outlineView.indentationPerLevel = 16
+        self.outlineView.style = .fullWidth
+        self.outlineView.usesAlternatingRowBackgroundColors = true
+        self.outlineView.allowsMultipleSelection = false
+        self.outlineView.allowsEmptySelection = true
+        self.outlineView.allowsColumnReordering = false
+        self.outlineView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        self.outlineView.sortDescriptors = [NSSortDescriptor(key: ProcessColumn.cpu.rawValue, ascending: false)]
+        self.outlineView.setAccessibilityLabel(NSLocalizedString("Processes", comment: ""))
 
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        self.tableView.menu = menu
+        self.outlineView.menu = menu
 
         let scrollView = NSScrollView()
         scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.documentView = self.tableView
+        scrollView.documentView = self.outlineView
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
@@ -283,7 +335,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         line.translatesAutoresizingMaskIntoConstraints = false
         line.boxType = .separator
 
-        [self.searchField, self.scopeControl, self.countLabel, scrollView, line, self.quitButton].forEach { root.addSubview($0) }
+        [self.searchField, self.scopeControl, self.groupButton, self.countLabel, scrollView, line, self.quitButton].forEach { root.addSubview($0) }
 
         NSLayoutConstraint.activate([
             self.searchField.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
@@ -293,8 +345,11 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
             self.scopeControl.centerYAnchor.constraint(equalTo: self.searchField.centerYAnchor),
             self.scopeControl.leadingAnchor.constraint(equalTo: self.searchField.trailingAnchor, constant: 12),
 
+            self.groupButton.centerYAnchor.constraint(equalTo: self.searchField.centerYAnchor),
+            self.groupButton.leadingAnchor.constraint(equalTo: self.scopeControl.trailingAnchor, constant: 14),
+
             self.countLabel.centerYAnchor.constraint(equalTo: self.searchField.centerYAnchor),
-            self.countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: self.scopeControl.trailingAnchor, constant: 12),
+            self.countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: self.groupButton.trailingAnchor, constant: 12),
             self.countLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
 
             scrollView.topAnchor.constraint(equalTo: self.searchField.bottomAnchor, constant: 12),
@@ -318,15 +373,15 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         super.viewDidLayout()
         // Once, when the table first has a width: the Process column takes up the slack, so
         // every column is in view without scrolling sideways.
-        if !self.fittedColumns, self.tableView.enclosingScrollView?.contentSize.width ?? 0 > 0 {
+        if !self.fittedColumns, self.outlineView.enclosingScrollView?.contentSize.width ?? 0 > 0 {
             self.fittedColumns = true
-            self.tableView.sizeToFit()
+            self.outlineView.sizeToFit()
         }
     }
 
     public override func viewDidAppear() {
         super.viewDidAppear()
-        self.view.window?.makeFirstResponder(self.tableView)
+        self.view.window?.makeFirstResponder(self.outlineView)
 
         // If samples stop arriving the list would sit there looking live. Say so instead.
         self.stallTimer?.invalidate()
@@ -372,7 +427,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
     }
 
     public func clear() {
-        _ = self.view    // loads it; loadViewIfNeeded() needs macOS 14
+        _ = self.view
         self.all = []
         self.loaded = false
         self.lastUpdate = nil
@@ -381,7 +436,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
     }
 
     public func setSearch(_ text: String) {
-        _ = self.view    // loads it; loadViewIfNeeded() needs macOS 14
+        _ = self.view
         self.searchField.stringValue = text
         self.rearrange()
     }
@@ -393,9 +448,29 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         self.apply(scope)
     }
 
+    /// Groups helpers under their app or not, as the checkbox does, and remembers it.
+    public func setGrouped(_ grouped: Bool) {
+        _ = self.view
+        self.groupButton.state = grouped ? .on : .off
+        self.applyGrouping(grouped)
+    }
+
+    /// Opens the group of the app with this pid, as a click on its triangle does.
+    public func expandGroup(pid: Int) {
+        _ = self.view
+        guard let node = self.roots.first(where: { $0.value.pid == pid && !$0.children.isEmpty }) else { return }
+        self.outlineView.expandItem(node)
+    }
+
     private func apply(_ scope: ProcessScope) {
         self.scope = scope
         self.store?.savedProcessFilter = scope.rawValue
+        self.rearrange()
+    }
+
+    private func applyGrouping(_ grouped: Bool) {
+        self.grouped = grouped
+        self.store?.savedProcessGrouping = grouped
         self.rearrange()
     }
 
@@ -405,9 +480,18 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         self.apply(ProcessListViewController.scopes[index].scope)
     }
 
+    @objc private func groupingChanged() {
+        self.applyGrouping(self.groupButton.state == .on)
+    }
+
+    /// Selects the row of this pid: a plain process first, else the group its app heads.
     public func select(pid: Int) {
-        _ = self.view    // loads it; loadViewIfNeeded() needs macOS 14
-        self.selected = self.rows.first(where: { $0.pid == pid })?.identity
+        _ = self.view
+        if let node = self.nodes.values.first(where: { if case .process(let id) = $0.key { return id.pid == pid } else { return false } }), self.outlineView.row(forItem: node) >= 0 {
+            self.selected = node.key
+        } else {
+            self.selected = self.roots.first(where: { $0.value.pid == pid })?.key
+        }
         self.rearrange()
     }
 
@@ -416,17 +500,22 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
     }
 
     private var sorting: (column: ProcessColumn, ascending: Bool) {
-        guard let descriptor = self.tableView.sortDescriptors.first,
+        guard let descriptor = self.outlineView.sortDescriptors.first,
               let column = descriptor.key.flatMap({ ProcessColumn(rawValue: $0) }) else {
             return (.cpu, false)
         }
         return (column, descriptor.ascending)
     }
 
+    private var searching: Bool {
+        return !self.searchField.stringValue.allSatisfy { $0.isWhitespace }
+    }
+
     private func rearrange() {
         let sorting = self.sorting
-        self.rows = ProcessTable.arrange(
+        let tree = ProcessTable.arrangeTree(
             self.all,
+            grouped: self.grouped,
             scope: self.scope,
             currentUID: self.currentUID,
             search: self.searchField.stringValue,
@@ -434,27 +523,57 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
             ascending: sorting.ascending
         )
 
-        self.restoringSelection = true
-        self.tableView.reloadData()
-        if let selected = self.selected, let row = self.rows.firstIndex(where: { $0.identity == selected }) {
-            self.tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        // Reuse the node of every row still shown, so the outline keeps it.
+        var next: [ProcessOutlineNode.Key: ProcessOutlineNode] = [:]
+        func node(_ key: ProcessOutlineNode.Key, _ value: ProcessNode) -> ProcessOutlineNode {
+            let node = self.nodes[key] ?? ProcessOutlineNode(key: key, value: value)
+            node.value = value
+            node.children = []
+            next[key] = node
+            return node
+        }
+        self.roots = tree.map { item in
+            switch item {
+            case .process(let entry):
+                return node(.process(entry.identity), item)
+            case .group(let group):
+                let parent = node(.group(group.identity), item)
+                parent.children = group.members.map { node(.process($0.identity), .process($0)) }
+                return parent
+            }
+        }
+        self.nodes = next
+        self.shownProcessCount = tree.reduce(0) { $0 + $1.pids.count }
+
+        self.rebuilding = true
+        self.outlineView.reloadData()
+        // A search opens every group it found something in, without changing which groups
+        // stay open once it is cleared.
+        for root in self.roots where !root.children.isEmpty {
+            if case .group(let id) = root.key, self.searching || self.expandedGroups.contains(id) {
+                self.outlineView.expandItem(root)
+            }
+        }
+        if let selected = self.selected, let node = self.nodes[selected], case let row = self.outlineView.row(forItem: node), row >= 0 {
+            self.outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         } else {
-            // Gone, or hidden by the search or the filter. A hidden process must not stay armed for Quit.
-            self.tableView.deselectAll(nil)
+            // Gone, hidden by the search or the filter, or inside a closed group. A process
+            // that cannot be seen must not stay armed for Quit.
+            self.outlineView.deselectAll(nil)
             self.selected = nil
         }
-        self.restoringSelection = false
+        self.rebuilding = false
 
         self.updateStatus()
     }
 
-    private var selectedEntry: ProcessEntry? {
-        guard let selected = self.selected else { return nil }
-        return self.rows.first(where: { $0.identity == selected })
+    private var selectedNode: ProcessOutlineNode? {
+        guard let selected = self.selected, let node = self.nodes[selected], self.outlineView.row(forItem: node) >= 0 else { return nil }
+        return node
     }
 
     private func updateStatus() {
-        self.quitButton.isEnabled = (self.selectedEntry?.pid ?? 0) > 1
+        self.quitButton.isEnabled = (self.selectedNode?.value.pid ?? 0) > 1
 
         self.countLabel.textColor = .secondaryLabelColor
         guard self.loaded else {
@@ -466,10 +585,10 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
             self.countLabel.textColor = .systemRed
             return
         }
-        if self.rows.count == self.all.count {
+        if self.shownProcessCount == self.all.count {
             self.countLabel.stringValue = String(format: NSLocalizedString("%d processes", comment: ""), self.all.count)
         } else {
-            self.countLabel.stringValue = String(format: NSLocalizedString("%d of %d processes", comment: ""), self.rows.count, self.all.count)
+            self.countLabel.stringValue = String(format: NSLocalizedString("%d of %d processes", comment: ""), self.shownProcessCount, self.all.count)
         }
     }
 
@@ -477,50 +596,77 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         self.rearrange()
     }
 
-    // MARK: - table
+    // MARK: - outline
 
-    public func numberOfRows(in tableView: NSTableView) -> Int {
-        return self.rows.count
+    public func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        guard let node = item as? ProcessOutlineNode else { return self.roots.count }
+        return node.children.count
     }
 
-    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let tableColumn, let column = ProcessColumn(rawValue: tableColumn.identifier.rawValue), self.rows.indices.contains(row) else {
+    public func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        guard let node = item as? ProcessOutlineNode else { return self.roots[index] }
+        return node.children[index]
+    }
+
+    public func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        return !((item as? ProcessOutlineNode)?.children.isEmpty ?? true)
+    }
+
+    public func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        guard let tableColumn, let column = ProcessColumn(rawValue: tableColumn.identifier.rawValue), let node = item as? ProcessOutlineNode else {
             return nil
         }
-        let entry = self.rows[row]
-        let cell = (tableView.makeView(withIdentifier: tableColumn.identifier, owner: self) as? NSTableCellView) ?? self.makeCell(column)
+        let cell = (outlineView.makeView(withIdentifier: tableColumn.identifier, owner: self) as? NSTableCellView) ?? self.makeCell(column)
+        let row = node.value.row
+        var exact = true
+        var entry: ProcessEntry?
+        var group: ProcessGroup?
+        switch node.value {
+        case .process(let value):
+            entry = value
+            exact = value.memoryIsExact
+        case .group(let value):
+            group = value
+            exact = value.memoryIsExact
+        }
 
         cell.toolTip = nil
         switch column {
         case .name:
-            cell.textField?.stringValue = entry.name
-            cell.imageView?.image = self.icon(for: entry)
-            cell.toolTip = entry.path ?? entry.name
+            if let group {
+                cell.textField?.stringValue = "\(group.name) (\(group.members.count))"
+                cell.imageView?.image = self.icon(forPath: group.head.path)
+                cell.toolTip = String(format: NSLocalizedString("%@ and the processes that belong to it: figures are their totals", comment: ""), group.name)
+            } else if let entry {
+                cell.textField?.stringValue = entry.name
+                cell.imageView?.image = self.icon(forPath: entry.path)
+                cell.toolTip = entry.path ?? entry.name
+            }
         case .pid:
-            cell.textField?.stringValue = "\(entry.pid)"
+            cell.textField?.stringValue = "\(row.pid)"
         case .user:
-            cell.textField?.stringValue = entry.user
+            cell.textField?.stringValue = row.user
         case .cpu:
-            cell.textField?.stringValue = ProcessFormat.cpu(entry.cpu)
+            cell.textField?.stringValue = ProcessFormat.cpu(row.cpu)
         case .memory:
-            cell.textField?.stringValue = ProcessFormat.memory(entry.memory, exact: entry.memoryIsExact)
-            if entry.memory != nil && !entry.memoryIsExact {
+            cell.textField?.stringValue = ProcessFormat.memory(row.memory, exact: exact)
+            if row.memory != nil && !exact {
                 cell.toolTip = NSLocalizedString("Rounded. macOS gives exact figures only for your own processes.", comment: "")
             }
         case .disk:
-            cell.textField?.stringValue = ProcessFormat.rate(entry.diskRate)
-            if let read = entry.diskReadRate, let write = entry.diskWriteRate {
+            cell.textField?.stringValue = ProcessFormat.rate(row.diskRate)
+            if let entry, let read = entry.diskReadRate, let write = entry.diskWriteRate {
                 cell.toolTip = String(
                     format: NSLocalizedString("Read %@, written %@", comment: ""),
                     ProcessFormat.rate(read), ProcessFormat.rate(write)
                 )
-            } else if entry.memory != nil && !entry.memoryIsExact {
+            } else if row.memory != nil && !exact {
                 cell.toolTip = NSLocalizedString("macOS gives disk figures only for your own processes.", comment: "")
             }
         case .threads:
-            cell.textField?.stringValue = entry.threads.map { "\($0)" } ?? ProcessFormat.missing
+            cell.textField?.stringValue = row.threads.map { "\($0)" } ?? ProcessFormat.missing
         case .cpuTime:
-            cell.textField?.stringValue = ProcessFormat.cpuTime(entry.cpuTime)
+            cell.textField?.stringValue = ProcessFormat.cpuTime(row.cpuTime)
         }
         return cell
     }
@@ -566,8 +712,8 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
 
     /// A helper buried inside an app gets that app's icon. Icons are kept per app, not per
     /// process: a browser's forty helpers share one.
-    private func icon(for entry: ProcessEntry) -> NSImage {
-        let bundle = entry.path.flatMap { ProcessNaming.appBundlePath(forExecutable: $0) } ?? ""
+    private func icon(forPath path: String?) -> NSImage {
+        let bundle = path.flatMap { ProcessNaming.appBundlePath(forExecutable: $0) } ?? ""
         if let cached = self.icons.object(forKey: bundle as NSString) {
             return cached
         }
@@ -577,14 +723,28 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         return image
     }
 
-    public func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+    public func outlineView(_ outlineView: NSOutlineView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
         self.rearrange()
     }
 
-    public func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !self.restoringSelection else { return }
-        let row = self.tableView.selectedRow
-        self.selected = self.rows.indices.contains(row) ? self.rows[row].identity : nil
+    public func outlineViewSelectionDidChange(_ notification: Notification) {
+        guard !self.rebuilding else { return }
+        self.selected = (self.outlineView.item(atRow: self.outlineView.selectedRow) as? ProcessOutlineNode)?.key
+        self.updateStatus()
+    }
+
+    public func outlineViewItemDidExpand(_ notification: Notification) {
+        guard !self.rebuilding, let node = notification.userInfo?["NSObject"] as? ProcessOutlineNode, case .group(let id) = node.key else { return }
+        self.expandedGroups.insert(id)
+    }
+
+    public func outlineViewItemDidCollapse(_ notification: Notification) {
+        guard !self.rebuilding, let node = notification.userInfo?["NSObject"] as? ProcessOutlineNode, case .group(let id) = node.key else { return }
+        self.expandedGroups.remove(id)
+        // The selection may have been inside: it is gone from view, so it is no longer armed.
+        if let selected = self.selected, self.nodes[selected].map({ self.outlineView.row(forItem: $0) < 0 }) ?? true {
+            self.selected = nil
+        }
         self.updateStatus()
     }
 
@@ -595,47 +755,72 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
 
         // A right click acts on the row under the pointer, so select it first: the menu's
         // actions and the Quit button then mean the same process.
-        let row = self.tableView.clickedRow
-        guard self.rows.indices.contains(row) else { return }
-        self.tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        guard let entry = self.selectedEntry else { return }
+        let row = self.outlineView.clickedRow
+        guard row >= 0, let node = self.outlineView.item(atRow: row) as? ProcessOutlineNode else { return }
+        self.outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        self.selected = node.key
 
         let quit = NSMenuItem(title: NSLocalizedString("Quit Process…", comment: ""), action: #selector(self.quitSelected), keyEquivalent: "")
         quit.target = self
-        quit.isEnabled = entry.pid > 1
+        quit.isEnabled = node.value.pid > 1
         menu.addItem(quit)
 
         let reveal = NSMenuItem(title: NSLocalizedString("Show in Finder", comment: ""), action: #selector(self.revealSelected), keyEquivalent: "")
         reveal.target = self
-        reveal.isEnabled = entry.path != nil
+        reveal.isEnabled = self.revealPath(node) != nil
         menu.addItem(reveal)
     }
 
+    /// A group shows its app; a process shows its program.
+    private func revealPath(_ node: ProcessOutlineNode) -> String? {
+        switch node.value {
+        case .process(let entry): return entry.path
+        case .group(let group): return group.head.bundlePath ?? group.head.path
+        }
+    }
+
     @objc private func revealSelected() {
-        guard let path = self.selectedEntry?.path else { return }
+        guard let node = self.selectedNode, let path = self.revealPath(node) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     @objc private func quitSelected() {
         // The process is captured here, by identity. The list goes on refreshing behind the
-        // question, and the answer must apply to the process that was asked about.
-        guard let entry = self.selectedEntry, entry.pid > 1, let window = self.view.window else { return }
+        // question, and the answer must apply to the process that was asked about. Quitting a
+        // group quits its app; its helpers close with it.
+        guard let node = self.selectedNode, node.value.pid > 1, let window = self.view.window else { return }
+        let target: ProcessEntry
+        var helpers = 0
+        switch node.value {
+        case .process(let entry):
+            target = entry
+        case .group(let group):
+            target = group.head
+            helpers = group.members.count - 1
+        }
 
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = String(format: NSLocalizedString("Quit “%@”?", comment: ""), entry.name)
-        alert.informativeText = String(
-            format: NSLocalizedString("PID %d, owned by %@. Force Quit closes it at once, and anything unsaved in it is lost.", comment: ""),
-            entry.pid, entry.user
-        )
+        alert.messageText = String(format: NSLocalizedString("Quit “%@”?", comment: ""), target.name)
+        if helpers > 0 {
+            alert.informativeText = String(
+                format: NSLocalizedString("PID %d, owned by %@. The %d processes grouped under it usually close with it. Force Quit closes it at once, and anything unsaved in it is lost.", comment: ""),
+                target.pid, target.user, helpers
+            )
+        } else {
+            alert.informativeText = String(
+                format: NSLocalizedString("PID %d, owned by %@. Force Quit closes it at once, and anything unsaved in it is lost.", comment: ""),
+                target.pid, target.user
+            )
+        }
         alert.addButton(withTitle: NSLocalizedString("Quit", comment: ""))
         alert.addButton(withTitle: NSLocalizedString("Force Quit", comment: ""))
         alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "")).keyEquivalent = "\u{1b}"
 
         alert.beginSheetModal(for: window) { [weak self] response in
             switch response {
-            case .alertFirstButtonReturn: self?.finishQuit(entry, force: false)
-            case .alertSecondButtonReturn: self?.finishQuit(entry, force: true)
+            case .alertFirstButtonReturn: self?.finishQuit(target, force: false)
+            case .alertSecondButtonReturn: self?.finishQuit(target, force: true)
             default: break
             }
         }

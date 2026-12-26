@@ -364,8 +364,8 @@ final class ProcessMergerTests: StopAtFirstFailure {
     }
 }
 
-private func entry(_ pid: Int, _ name: String, user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil, diskRead: Double? = nil, diskWrite: Double? = nil) -> ProcessEntry {
-    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: 1, uid: uid, user: user, name: name, path: path, isApp: isApp, cpu: cpu, memory: memory, memoryIsExact: true, threads: nil, cpuTime: nil, diskReadRate: diskRead, diskWriteRate: diskWrite)
+private func entry(_ pid: Int, _ name: String, user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil, diskRead: Double? = nil, diskWrite: Double? = nil, threads: Int? = nil, exact: Bool = true, responsible: Int? = nil, bundle: String? = nil, ppid: Int = 1) -> ProcessEntry {
+    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: ppid, uid: uid, user: user, name: name, path: path, isApp: isApp, cpu: cpu, memory: memory, memoryIsExact: exact, threads: threads, cpuTime: nil, diskReadRate: diskRead, diskWriteRate: diskWrite, responsiblePID: responsible, bundlePath: bundle)
 }
 
 final class ProcessTableTests: StopAtFirstFailure {
@@ -566,6 +566,191 @@ final class QuitShortcutTests: StopAtFirstFailure {
     }
 }
 
+/// Shapes seen on the Mac mini 2026-12-26: VS Code's helpers live inside its bundle; Safari's
+/// web pages run in a WebKit service (.xpc) that macOS records as Safari's; a shell and an
+/// extension run from VS Code are recorded as VS Code's too, but are not its helpers.
+final class ProcessGroupingTests: StopAtFirstFailure {
+    private let code = "/Applications/Visual Studio Code.app"
+    private let safari = "/Applications/Safari.app"
+    private let chrome = "/Applications/Google Chrome.app"
+    private let xcode = "/Applications/Xcode.app"
+    private var chromeHelper: String { self.chrome + "/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Aperitif).app" }
+    private var simulator: String { self.xcode + "/Contents/Developer/Applications/Simulator.app" }
+
+    private lazy var list: [ProcessEntry] = [
+        entry(1, "launchd", user: "root", uid: 0, exact: false),
+        entry(680, "WindowServer", user: "_windowserver", uid: 88, cpu: 22, memory: 700, exact: false),
+        entry(100, "Code", isApp: true, cpu: 3, memory: 100, path: code + "/Contents/MacOS/Electron", diskRead: 1, diskWrite: 1, threads: 30, responsible: 100, bundle: code),
+        entry(101, "Code Helper (Renderer)", cpu: 40, memory: 500, path: code + "/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)", diskRead: 2, diskWrite: 2, threads: 20, responsible: 100),
+        entry(102, "Code Helper (Plugin)", cpu: 20, memory: 300, path: code + "/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)", diskRead: 0, diskWrite: 4, threads: 10, responsible: 100),
+        entry(103, "zsh", cpu: 0, memory: 5, path: "/bin/zsh", responsible: 100),
+        entry(104, "cpptools", cpu: 90, memory: 900, path: "/Users/josh/.vscode/extensions/ms-vscode.cpptools-1.2/bin/cpptools", responsible: 100),
+        entry(200, "Safari", isApp: true, cpu: 1, memory: 200, path: safari + "/Contents/MacOS/Safari", responsible: 200, bundle: safari),
+        entry(201, "Safari Web Content", cpu: 10, memory: 400, path: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent", responsible: 200),
+        entry(300, "Finder", isApp: true, cpu: 2, memory: 300, path: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", responsible: 300, bundle: "/System/Library/CoreServices/Finder.app"),
+        entry(400, "Dropbox", cpu: 0.5, memory: 150, path: "/Applications/Dropbox.app/Contents/MacOS/Dropbox", responsible: 400, bundle: "/Applications/Dropbox.app"),
+        entry(401, "Dropbox Helper", cpu: 0.2, memory: 60, path: "/Applications/Dropbox.app/Contents/Frameworks/Dropbox Helper.app/Contents/MacOS/Dropbox Helper", responsible: 400),
+        entry(500, "Updater", cpu: 0.1, memory: 10, path: "/Applications/Gone.app/Contents/MacOS/Updater", responsible: 500),
+        // Chrome started by another program: macOS records its helpers against that program.
+        entry(600, "Google Chrome", isApp: true, cpu: 0.3, memory: 90, path: chrome + "/Contents/MacOS/Google Chrome", responsible: 950, bundle: chrome),
+        entry(601, "Google Chrome Helper", cpu: 0.2, memory: 40, path: chrome + "/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper", responsible: 950),
+        // Chrome's helpers are running apps of their own, nested in Chrome's bundle.
+        entry(602, "Google Chrome Helper (Aperitif)", cpu: 0.2, memory: 50, path: chromeHelper + "/Contents/MacOS/Google Chrome Helper (Aperitif)", responsible: 950, bundle: chromeHelper, ppid: 600),
+        // Its GPU helper calls itself responsible for itself; Chrome is its parent.
+        entry(603, "Google Chrome Helper (Aperitif GPU)", cpu: 0.2, memory: 50, path: chrome + "/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Aperitif GPU).app/Contents/MacOS/Google Chrome Helper (Aperitif GPU)", responsible: 603, ppid: 600),
+        // Simulator is a Dock app inside Xcode's bundle: it keeps a group of its own.
+        entry(800, "Simulator", isApp: true, cpu: 0.1, memory: 100, path: simulator + "/Contents/MacOS/Simulator", responsible: 800, bundle: simulator),
+        entry(801, "Simulator Helper", cpu: 0.1, memory: 10, path: simulator + "/Contents/Resources/Simulator Helper", responsible: 800, ppid: 800),
+        // A compiler that lives in Xcode's bundle, run from VS Code's terminal.
+        entry(700, "Xcode", isApp: true, cpu: 0.4, memory: 800, path: xcode + "/Contents/MacOS/Xcode", responsible: 700, bundle: xcode),
+        entry(701, "swift-frontend", cpu: 0.1, memory: 300, path: xcode + "/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend", responsible: 100),
+        // Another user's helper inside an app: macOS will not say who started it.
+        entry(402, "Dropbox Updater", user: "root", uid: 0, memory: 20, path: "/Applications/Dropbox.app/Contents/Resources/Updater", exact: false)
+    ]
+
+    private func tree(scope: ProcessScope = .all, search: String = "", by column: ProcessColumn = .cpu, ascending: Bool = false) -> [ProcessNode] {
+        return ProcessTable.arrangeTree(self.list, scope: scope, currentUID: 501, search: search, by: column, ascending: ascending)
+    }
+
+    private func group(_ nodes: [ProcessNode], _ head: Int) -> ProcessGroup? {
+        for node in nodes { if case .group(let g) = node, g.head.pid == head { return g } }
+        return nil
+    }
+
+    private func loose(_ nodes: [ProcessNode]) -> [Int] {
+        return nodes.compactMap { if case .process(let p) = $0 { return p.pid } else { return nil } }
+    }
+
+    func testHelpersInsideTheAppBundleGroupUnderTheApp() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 100))
+        XCTAssertEqual(Set(g.members.map { $0.pid }), [100, 101, 102])
+    }
+
+    func testAServiceMacOSStartedForTheAppGroupsUnderIt() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 200), "Safari's web pages run in WebKit's service, outside Safari's bundle")
+        XCTAssertEqual(Set(g.members.map { $0.pid }), [200, 201])
+    }
+
+    func testAProgramRunFromTheAppIsNotItsHelper() {
+        // macOS records the shell and the extension as VS Code's, but they are not part of it.
+        let rows = self.loose(self.tree())
+        XCTAssertTrue(rows.contains(103))
+        XCTAssertTrue(rows.contains(104))
+    }
+
+    func testAnAppWithNoHelpersIsAPlainRow() {
+        XCTAssertNil(self.group(self.tree(), 300))
+        XCTAssertTrue(self.loose(self.tree()).contains(300))
+    }
+
+    func testAMenuBarAppHeadsAGroupToo() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 400))
+        XCTAssertEqual(Set(g.members.map { $0.pid }), [400, 401, 402], "its root updater too: macOS will not say who started another user's process")
+    }
+
+    func testAHelperStartedByTheAppsLauncherIsTheAppsToo() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 600), "macOS records Chrome's helpers against whatever started Chrome")
+        XCTAssertTrue(g.members.contains { $0.pid == 601 })
+    }
+
+    func testAHelperThatIsItselfAnAppGroupsUnderTheOuterApp() throws {
+        // Seen 2026-12-26: each Chrome helper headed a group of one, and Chrome's held 2 of 7.
+        let g = try XCTUnwrap(self.group(self.tree(), 600))
+        XCTAssertTrue(g.members.contains { $0.pid == 602 })
+        XCTAssertNil(self.group(self.tree(), 602))
+    }
+
+    func testAHelperStartedDirectlyByTheAppIsTheAppsToo() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 600))
+        XCTAssertTrue(g.members.contains { $0.pid == 603 }, "it names itself responsible, but Chrome is its parent")
+        XCTAssertEqual(Set(g.members.map { $0.pid }), [600, 601, 602, 603])
+    }
+
+    func testANestedDockAppHeadsItsOwnGroup() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 800), "Simulator lives inside Xcode but is an app of its own")
+        XCTAssertEqual(Set(g.members.map { $0.pid }), [800, 801])
+    }
+
+    func testAToolInsideAnAppStartedByAnotherAppIsNotItsHelper() {
+        // Xcode's bundle holds the compilers; one run from VS Code's terminal is not Xcode's.
+        XCTAssertNil(self.group(self.tree(), 700))
+        XCTAssertTrue(self.loose(self.tree()).contains(701))
+    }
+
+    func testAHelperWhoseAppIsNotRunningStaysAPlainRow() {
+        XCTAssertTrue(self.loose(self.tree()).contains(500))
+    }
+
+    func testEveryProcessIsListedExactlyOnce() {
+        let pids = self.tree().flatMap { $0.pids }
+        XCTAssertEqual(pids.count, self.list.count)
+        XCTAssertEqual(Set(pids), Set(self.list.map { $0.pid }))
+    }
+
+    func testAGroupShowsTheTotalsOfItsMembers() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 100))
+        XCTAssertEqual(g.cpu ?? -1, 63, accuracy: 0.0001)
+        XCTAssertEqual(g.memory, 900)
+        XCTAssertTrue(g.memoryIsExact)
+        XCTAssertEqual(g.threads, 60)
+        XCTAssertEqual(g.diskRate ?? -1, 10, accuracy: 0.0001)
+        XCTAssertEqual(g.name, "Code")
+        XCTAssertEqual(g.pid, 100, "a group's pid is its app's")
+    }
+
+    func testAGroupTotalCountsWhatIsKnown() {
+        let partial = ProcessGroup(head: entry(1, "a", cpu: 5, memory: 10, exact: true), members: [entry(1, "a", cpu: 5, memory: 10), entry(2, "b", cpu: nil, memory: 20, exact: false)])
+        XCTAssertEqual(partial.cpu, 5)
+        XCTAssertEqual(partial.memory, 30)
+        XCTAssertFalse(partial.memoryIsExact, "one rounded member makes the total rounded")
+        let unknown = ProcessGroup(head: entry(1, "a"), members: [entry(1, "a"), entry(2, "b")])
+        XCTAssertNil(unknown.cpu, "nothing known is no figure, not zero")
+        XCTAssertNil(unknown.memory)
+    }
+
+    func testGroupsSortAmongProcessesByTheirTotals() {
+        let order = self.tree().map { $0.pid }
+        XCTAssertEqual(Array(order.prefix(4)), [104, 100, 680, 200], "cpptools 90, then VS Code's 63 in all, WindowServer 22, Safari's 11")
+    }
+
+    func testMembersAreSortedInsideTheirGroup() throws {
+        let g = try XCTUnwrap(self.group(self.tree(), 100))
+        XCTAssertEqual(g.members.map { $0.pid }, [101, 102, 100])
+        let byName = try XCTUnwrap(self.group(self.tree(by: .name, ascending: true), 100))
+        XCTAssertEqual(byName.members.map { $0.pid }, [100, 102, 101])
+    }
+
+    func testTheFilterJudgesAGroupByItsApp() throws {
+        let apps = self.tree(scope: .apps)
+        XCTAssertEqual(Set(apps.map { $0.pid }), [100, 200, 300, 600, 700, 800], "Dock apps; Dropbox lives in the menu bar")
+        XCTAssertEqual(try XCTUnwrap(self.group(apps, 100)).members.count, 3, "its helpers come with it")
+        XCTAssertTrue(self.tree(scope: .system).allSatisfy { if case .process = $0 { return true } else { return false } })
+    }
+
+    func testSearchingForTheAppKeepsTheWholeGroup() throws {
+        let g = try XCTUnwrap(self.group(self.tree(search: "safari"), 200))
+        XCTAssertEqual(g.members.count, 2)
+    }
+
+    func testSearchingForAHelperKeepsOnlyTheMatchingMembers() throws {
+        let nodes = self.tree(search: "renderer")
+        XCTAssertEqual(nodes.count, 1)
+        let g = try XCTUnwrap(self.group(nodes, 100), "the helper is shown inside its app")
+        XCTAssertEqual(g.members.map { $0.pid }, [101])
+        XCTAssertEqual(g.cpu ?? -1, 40, accuracy: 0.0001, "the total is of what is shown")
+    }
+
+    func testSearchMatchingNothingInAGroupDropsIt() {
+        XCTAssertNil(self.group(self.tree(search: "zsh"), 100))
+        XCTAssertEqual(self.loose(self.tree(search: "zsh")), [103])
+    }
+
+    func testUngroupedIsTheFlatList() {
+        let flat = ProcessTable.arrangeTree(self.list, grouped: false, scope: .all, currentUID: 501, search: "", by: .cpu, ascending: false)
+        XCTAssertEqual(flat.map { $0.pid }, ProcessTable.arrange(self.list, search: "", by: .cpu, ascending: false).map { $0.pid })
+    }
+}
+
 final class ProcessFormatTests: StopAtFirstFailure {
     func testCPU() {
         XCTAssertEqual(ProcessFormat.cpu(89.24), "89.2")
@@ -621,6 +806,15 @@ final class ProcessNamingTests: StopAtFirstFailure {
             "/Applications/Visual Studio Code.app"
         )
         XCTAssertEqual(ProcessNaming.appBundlePath(forExecutable: "/System/Applications/Utilities/Disk Utility.app/Contents/MacOS/Disk Utility"), "/System/Applications/Utilities/Disk Utility.app")
+    }
+
+    func testAppBundlePathsGoInnermostFirst() {
+        // Simulator lives inside Xcode: its helpers belong to Simulator before Xcode.
+        XCTAssertEqual(
+            ProcessNaming.appBundlePaths(forExecutable: "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator"),
+            ["/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app", "/Applications/Xcode.app"]
+        )
+        XCTAssertEqual(ProcessNaming.appBundlePaths(forExecutable: "/usr/libexec/sysmond"), [])
     }
 
     func testPlainProgramHasNoApp() {

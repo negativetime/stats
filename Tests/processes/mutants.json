@@ -62,8 +62,8 @@
   {
     "name": "equal rows flip with the sort direction",
     "file": "Kit/processes/ProcessList.swift",
-    "old": "if result == .orderedSame { return a.pid < b.pid }",
-    "new": "if result == .orderedSame { return ascending ? a.pid < b.pid : a.pid > b.pid }"
+    "old": "if result == .orderedSame { return ra.pid < rb.pid }",
+    "new": "if result == .orderedSame { return ascending ? ra.pid < rb.pid : ra.pid > rb.pid }"
   },
   {
     "name": "digits match a pid anywhere",
@@ -190,5 +190,77 @@
     "file": "Kit/processes/ProcessesWindow.swift",
     "old": "return event.charactersIgnoringModifiers?.lowercased()",
     "new": "return event.keyCode == 12 ? \"q\" : event.charactersIgnoringModifiers?.lowercased()"
+  },
+  {
+    "name": "inside the bundle is enough, whoever started it",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "if let responsible = entry.responsiblePID, responsible != head.pid, responsible != head.responsiblePID, entry.ppid != head.pid {",
+    "new": "if false {"
+  },
+  {
+    "name": "a helper started by the app's launcher is left out",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "responsible != head.pid, responsible != head.responsiblePID, entry.ppid != head.pid {",
+    "new": "responsible != head.pid, entry.ppid != head.pid {"
+  },
+  {
+    "name": "a service macOS started for the app is left out",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "if path.contains(\".xpc/\"), let responsible = entry.responsiblePID, responsible != entry.pid {",
+    "new": "if false, let responsible = entry.responsiblePID, responsible != entry.pid {"
+  },
+  {
+    "name": "any program the app started counts as its helper",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "if path.contains(\".xpc/\"), let responsible = entry.responsiblePID, responsible != entry.pid {",
+    "new": "if let responsible = entry.responsiblePID, responsible != entry.pid {"
+  },
+  {
+    "name": "an app with no helpers becomes a group of one",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "            if all.count == 1 {",
+    "new": "            if all.count == 0 {"
+  },
+  {
+    "name": "a search for a helper keeps the whole group",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "let shown = tokens.isEmpty || ProcessTable.matches(head, tokens: tokens) ? all : all.filter { ProcessTable.matches($0, tokens: tokens) }",
+    "new": "let shown = all.contains { tokens.isEmpty || ProcessTable.matches($0, tokens: tokens) } ? all : []"
+  },
+  {
+    "name": "the filter judges each member, not the app",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "            guard scope.includes(head, currentUID: currentUID) else { continue }",
+    "new": "            guard all.allSatisfy({ scope.includes($0, currentUID: currentUID) }) else { continue }"
+  },
+  {
+    "name": "group totals count only the app's own process",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "self.cpu = ProcessGroup.total(members.map { $0.cpu })",
+    "new": "self.cpu = head.cpu"
+  },
+  {
+    "name": "helpers go to the outermost app, not the innermost running one",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "        return bundles.reversed()",
+    "new": "        return bundles"
+  },
+  {
+    "name": "a helper that is an app of its own heads its own group",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "            if bundles.contains(where: { $0 != bundle && bundle.hasPrefix($0 + \"/\") }) {",
+    "new": "            if false {"
+  },
+  {
+    "name": "a helper the app started directly is left out",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "responsible != head.responsiblePID, entry.ppid != head.pid {",
+    "new": "responsible != head.responsiblePID {"
+  },
+  {
+    "name": "a nested Dock app loses its group to the outer app",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "for (bundle, index) in Array(headByBundle) where !entries[index].isApp {",
+    "new": "for (bundle, index) in Array(headByBundle) {"
   }
 ]

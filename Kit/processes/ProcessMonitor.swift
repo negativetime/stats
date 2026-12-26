@@ -109,6 +109,21 @@ enum ProcessProbe {
         return String(cString: buffer)
     }
 
+    private typealias ResponsibleFunction = @convention(c) (CInt) -> CInt
+    /// macOS's record of which process is responsible for another (the one upstream's RAM
+    /// module reads). Not in the public headers, so it is looked up by name; nil if it is gone.
+    private static let responsibleFunction: ResponsibleFunction? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -1), "responsibility_get_pid_responsible_for_pid") else { return nil }
+        return unsafeBitCast(symbol, to: ResponsibleFunction.self)
+    }()
+
+    /// nil for another user's process: measured 2026-12-26, it answered for none of 294.
+    static func responsiblePID(pid: Int) -> Int? {
+        guard let function = ProcessProbe.responsibleFunction else { return nil }
+        let result = function(CInt(pid))
+        return result > 0 || (result == 0 && pid == 0) ? Int(result) : nil
+    }
+
     static func userName(uid: uid_t) -> String {
         guard let entry = getpwuid(uid), let name = entry.pointee.pw_name else { return "\(uid)" }
         return String(cString: name)
@@ -254,10 +269,18 @@ public final class ProcessMonitor {
         let now = ProcessInfo.processInfo.systemUptime
 
         // Asked on every sample and never kept: an app can show or hide its Dock icon while
-        // it runs (this one does), so a remembered answer would go stale.
+        // it runs (this one does), so a remembered answer would go stale. Apps in the Dock or
+        // the menu bar head groups; only Dock apps count for the Apps filter.
         var dockApps = Set<Int>()
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-            dockApps.insert(Int(app.processIdentifier))
+        var appBundles: [Int: String] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy != .prohibited {
+            let pid = Int(app.processIdentifier)
+            if app.activationPolicy == .regular {
+                dockApps.insert(pid)
+            }
+            if let bundle = app.bundleURL?.path {
+                appBundles[pid] = bundle
+            }
         }
 
         var names: [ProcessIdentity: Named] = [:]
@@ -297,7 +320,9 @@ public final class ProcessMonitor {
                 name: named.name,
                 path: named.path,
                 isApp: dockApps.contains(item.pid),
-                usage: ProcessProbe.usage(pid: item.pid)
+                usage: ProcessProbe.usage(pid: item.pid),
+                responsiblePID: ProcessProbe.responsiblePID(pid: item.pid),
+                bundlePath: appBundles[item.pid]
             ))
         }
         // Rebuilt from this sample alone, so the names of exited processes go with them.
