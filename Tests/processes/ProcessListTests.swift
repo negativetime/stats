@@ -203,7 +203,7 @@ final class LineSplitterTests: StopAtFirstFailure {
     }
 }
 
-private func native(_ pid: Int, start: Int64 = 1, comm: String = "proc", user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpuNanos: UInt64? = nil, footprint: UInt64 = 0, threads: Int? = 1) -> NativeProcess {
+private func native(_ pid: Int, start: Int64 = 1, comm: String = "proc", user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpuNanos: UInt64? = nil, footprint: UInt64 = 0, threads: Int? = 1, diskRead: UInt64 = 0, diskWritten: UInt64 = 0) -> NativeProcess {
     return NativeProcess(
         identity: ProcessIdentity(pid: pid, startMicros: start),
         ppid: 1,
@@ -213,7 +213,7 @@ private func native(_ pid: Int, start: Int64 = 1, comm: String = "proc", user: S
         name: comm,
         path: nil,
         isApp: isApp,
-        usage: cpuNanos.map { NativeProcess.Usage(footprint: footprint, cpuNanos: $0, threads: threads) }
+        usage: cpuNanos.map { NativeProcess.Usage(footprint: footprint, cpuNanos: $0, threads: threads, diskRead: diskRead, diskWritten: diskWritten) }
     )
 }
 
@@ -302,6 +302,49 @@ final class ProcessMergerTests: StopAtFirstFailure {
         XCTAssertEqual(shorter[0].cpu, 22.1)
     }
 
+    func testDiskRateIsBytesPerSecondSinceTheLastSample() {
+        var merger = ProcessMerger()
+        let first = merger.merge([native(10, cpuNanos: 0, diskRead: 5 << 20, diskWritten: 7 << 20)], at: 100, top: nil)
+        XCTAssertNil(first[0].diskReadRate, "one sample is not a rate")
+        XCTAssertNil(first[0].diskRate)
+
+        // 1 MB read and 3 MB written in 2 s.
+        let second = merger.merge([native(10, cpuNanos: 0, diskRead: 6 << 20, diskWritten: 10 << 20)], at: 102, top: nil)
+        XCTAssertEqual(second[0].diskReadRate ?? -1, Double(1 << 19), accuracy: 0.001)
+        XCTAssertEqual(second[0].diskWriteRate ?? -1, Double(3 << 19), accuracy: 0.001)
+        XCTAssertEqual(second[0].diskRate ?? -1, Double(2 << 20), accuracy: 0.001, "the column shows read and written together")
+    }
+
+    func testAQuietProcessReadsZeroNotUnknown() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, cpuNanos: 0, diskRead: 9, diskWritten: 9)], at: 100, top: nil)
+        XCTAssertEqual(merger.merge([native(10, cpuNanos: 0, diskRead: 9, diskWritten: 9)], at: 102, top: nil)[0].diskRate, 0)
+    }
+
+    func testANewProcessOnAnOldPidStartsItsDiskRateOver() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, start: 1, cpuNanos: 0, diskRead: 1 << 30, diskWritten: 0)], at: 100, top: nil)
+        let entries = merger.merge([native(10, start: 2, cpuNanos: 0, diskRead: (1 << 30) + (1 << 20), diskWritten: 0)], at: 102, top: nil)
+        XCTAssertNil(entries[0].diskRate, "another process's counter says nothing about this one")
+    }
+
+    func testDiskCounterThatWentBackwardsGivesNoRate() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(10, cpuNanos: 0, diskRead: 500, diskWritten: 500)], at: 100, top: nil)
+        let entries = merger.merge([native(10, cpuNanos: 0, diskRead: 400, diskWritten: 600)], at: 102, top: nil)
+        XCTAssertNil(entries[0].diskReadRate)
+        XCTAssertNil(entries[0].diskRate, "half a reading is not shown as the whole")
+        XCTAssertEqual(entries[0].diskWriteRate ?? -1, 50, accuracy: 0.001)
+    }
+
+    func testTopGivesNoDiskFigures() {
+        var merger = ProcessMerger()
+        _ = merger.merge([native(680, comm: "WindowServer", user: "_windowserver")], at: 100, top: top(sample(680, command: "WindowServer")))
+        let entries = merger.merge([native(680, comm: "WindowServer", user: "_windowserver")], at: 102, top: top(sample(680, command: "WindowServer")))
+        XCTAssertNotNil(entries[0].cpu, "top fills in the CPU")
+        XCTAssertNil(entries[0].diskRate, "but top has no disk column, and nothing is made up")
+    }
+
     func testOwnerAndAppFlagAreCarriedToTheRow() {
         var merger = ProcessMerger()
         let entries = merger.merge([native(10, uid: 501, isApp: true), native(11, user: "root", uid: 0)], at: 100, top: nil)
@@ -320,8 +363,8 @@ final class ProcessMergerTests: StopAtFirstFailure {
     }
 }
 
-private func entry(_ pid: Int, _ name: String, user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil) -> ProcessEntry {
-    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: 1, uid: uid, user: user, name: name, path: path, isApp: isApp, cpu: cpu, memory: memory, memoryIsExact: true, threads: nil, cpuTime: nil)
+private func entry(_ pid: Int, _ name: String, user: String = "josh", uid: UInt32 = 501, isApp: Bool = false, cpu: Double? = nil, memory: UInt64? = nil, path: String? = nil, diskRead: Double? = nil, diskWrite: Double? = nil) -> ProcessEntry {
+    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: 1), ppid: 1, uid: uid, user: user, name: name, path: path, isApp: isApp, cpu: cpu, memory: memory, memoryIsExact: true, threads: nil, cpuTime: nil, diskReadRate: diskRead, diskWriteRate: diskWrite)
 }
 
 final class ProcessTableTests: StopAtFirstFailure {
@@ -353,6 +396,12 @@ final class ProcessTableTests: StopAtFirstFailure {
         let up = self.pids(by: .cpu, ascending: true)
         XCTAssertLessThan(try XCTUnwrap(down.firstIndex(of: 30)), try XCTUnwrap(down.firstIndex(of: 50)))
         XCTAssertLessThan(try XCTUnwrap(up.firstIndex(of: 30)), try XCTUnwrap(up.firstIndex(of: 50)))
+    }
+
+    func testSortsByDiskWithTheBusiestFirstAndUnknownLast() {
+        let list = [entry(1, "a", diskRead: 0, diskWrite: 0), entry(2, "b"), entry(3, "c", diskRead: 100, diskWrite: 900), entry(4, "d", diskRead: 600, diskWrite: 0)]
+        XCTAssertEqual(ProcessTable.arrange(list, search: "", by: .disk, ascending: false).map { $0.pid }, [3, 4, 1, 2])
+        XCTAssertEqual(ProcessTable.arrange(list, search: "", by: .disk, ascending: true).map { $0.pid }, [1, 4, 3, 2])
     }
 
     func testSortsByNameIgnoringCase() {
@@ -503,6 +552,18 @@ final class ProcessFormatTests: StopAtFirstFailure {
         XCTAssertEqual(ProcessFormat.memory(5932 << 20, exact: false), "5932 MB")
         XCTAssertEqual(ProcessFormat.memory(12 << 30, exact: false), "12 GB", "top printed 12G: showing 12.00 GB would claim digits it never had")
         XCTAssertEqual(ProcessFormat.memory(0, exact: false), "0 B")
+    }
+
+    func testDiskRate() {
+        XCTAssertEqual(ProcessFormat.rate(0), "0 B/s")
+        XCTAssertEqual(ProcessFormat.rate(512), "512 B/s")
+        XCTAssertEqual(ProcessFormat.rate(1024), "1 KB/s")
+        XCTAssertEqual(ProcessFormat.rate(300 * 1024), "300 KB/s")
+        XCTAssertEqual(ProcessFormat.rate(74 * 1_048_576), "74.0 MB/s")
+        XCTAssertEqual(ProcessFormat.rate(1.5 * 1_073_741_824), "1.50 GB/s")
+        XCTAssertEqual(ProcessFormat.rate(nil), "–")
+        XCTAssertEqual(ProcessFormat.rate(-5), "–", "a negative rate is a bug, not a figure")
+        XCTAssertEqual(ProcessFormat.rate(.infinity), "–")
     }
 
     func testCPUTime() {

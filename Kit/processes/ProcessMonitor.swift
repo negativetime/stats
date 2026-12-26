@@ -12,6 +12,8 @@
 //     is why the list is never made to wait for it.
 //  Both were measured on macOS 27.3 (Apple M5 Pro), where top's MEM column and the native
 //  footprint agreed to the megabyte and its TIME column matched the native CPU time.
+//  Disk figures come from the native counters alone (top has no disk column), so other
+//  users' processes show none.
 //
 
 import AppKit
@@ -91,7 +93,13 @@ enum ProcessProbe {
 
         let ticks = info.ri_user_time &+ info.ri_system_time
         let nanos = Double(ticks) * Double(ProcessProbe.timebase.numer) / Double(max(ProcessProbe.timebase.denom, 1))
-        return NativeProcess.Usage(footprint: info.ri_phys_footprint, cpuNanos: UInt64(nanos), threads: threads)
+        return NativeProcess.Usage(
+            footprint: info.ri_phys_footprint,
+            cpuNanos: UInt64(nanos),
+            threads: threads,
+            diskRead: info.ri_diskio_bytesread,
+            diskWritten: info.ri_diskio_byteswritten
+        )
     }
 
     /// Works for other users' processes too, unlike the usage calls.

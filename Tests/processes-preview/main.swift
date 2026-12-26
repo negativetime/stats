@@ -62,13 +62,14 @@ func topChildren() -> [Int32] {
 func line(_ entry: ProcessEntry) -> String {
     let name = entry.name.count > 28 ? String(entry.name.prefix(27)) + "…" : entry.name
     return String(
-        format: "  %6d  %@  %@  cpu %7@  mem %10@%@  th %5@  time %10@",
+        format: "  %6d  %@  %@  cpu %7@  mem %10@%@  disk %10@  th %5@  time %10@",
         entry.pid,
         name.padding(toLength: 28, withPad: " ", startingAt: 0),
         entry.user.padding(toLength: 16, withPad: " ", startingAt: 0),
         ProcessFormat.cpu(entry.cpu),
         ProcessFormat.memory(entry.memory, exact: entry.memoryIsExact),
         entry.memory != nil && !entry.memoryIsExact ? "~" : " ",
+        ProcessFormat.rate(entry.diskRate),
         entry.threads.map { "\($0)" } ?? "–",
         ProcessFormat.cpuTime(entry.cpuTime)
     )
@@ -80,9 +81,22 @@ func sample(seconds: TimeInterval) {
     // One child that spins a full core and one that sleeps: the list must say 100 and 0.
     let busy = spawn("/usr/bin/yes", [])
     let idle = spawn("/bin/sleep", ["600"])
+    // A child that writes 8 MB, flushes it to the disk, and rests 0.1 s: about 75 MB/s,
+    // measured 2026-12-25. It rewrites one file in the temporary folder, removed at the end.
+    let blob = NSTemporaryDirectory() + "processes-preview-\(getpid()).bin"
+    let writer = spawn("/usr/bin/python3", ["-I", "-c", """
+        import os, sys, time
+        block = b"Z" * (8 << 20)
+        with open(sys.argv[1], "wb", buffering=0) as f:
+            while True:
+                f.seek(0); f.write(block); os.fsync(f.fileno()); time.sleep(0.1)
+        """, blob])
     defer {
         busy.terminate()
         idle.terminate()
+        writer.terminate()
+        writer.waitUntilExit()
+        try? FileManager.default.removeItem(atPath: blob)
     }
 
     let monitor = ProcessMonitor()
@@ -90,6 +104,7 @@ func sample(seconds: TimeInterval) {
     var updates = 0
     var latest: [ProcessEntry] = []
     var busyReadings: [Double] = []
+    var writerReadings: [Double] = []
     var firstUpdate: TimeInterval?
     var firstFromTop: TimeInterval?
 
@@ -105,6 +120,9 @@ func sample(seconds: TimeInterval) {
         print(String(format: "%5.1fs  %d processes: %d exact, %d from top, %d with no figures, %d with a CPU rate", elapsed, entries.count, exact, fromTop, entries.count - exact - fromTop, withCPU))
         if let cpu = entries.first(where: { $0.pid == Int(busy.processIdentifier) })?.cpu {
             busyReadings.append(cpu)
+        }
+        if let disk = entries.first(where: { $0.pid == Int(writer.processIdentifier) })?.diskRate {
+            writerReadings.append(disk)
         }
     }
     monitor.start()
@@ -124,6 +142,8 @@ func sample(seconds: TimeInterval) {
     ProcessTable.arrange(latest, search: "", by: .cpu, ascending: false).prefix(10).forEach { print(line($0)) }
     print("\nLargest:")
     ProcessTable.arrange(latest, search: "", by: .memory, ascending: false).prefix(6).forEach { print(line($0)) }
+    print("\nBusiest disk:")
+    ProcessTable.arrange(latest, search: "", by: .disk, ascending: false).prefix(6).forEach { print(line($0)) }
     print("\nOther users', busiest (a ~ marks a figure top rounded):")
     ProcessTable.arrange(latest.filter { !$0.memoryIsExact }, search: "", by: .cpu, ascending: false).prefix(6).forEach { print(line($0)) }
 
@@ -143,6 +163,12 @@ func sample(seconds: TimeInterval) {
     // On a Mac with more runnable threads than cores a spinning process gets less than a
     // whole core, so only the upper bound is tight.
     check(mean > 40 && mean < 104, String(format: "a process spinning one core reads near 100%% (mean %.1f over %d samples)", mean, settled.count))
+    let settledDisk = writerReadings.dropFirst()
+    let meanDisk = settledDisk.isEmpty ? -1 : settledDisk.reduce(0, +) / Double(settledDisk.count) / 1_048_576
+    check(meanDisk > 20 && meanDisk < 400, String(format: "a process flushing about 75 MB/s reads near that (mean %.1f MB/s over %d samples)", meanDisk, settledDisk.count))
+    let idleDisk = latest.first(where: { $0.pid == Int(idle.processIdentifier) })?.diskRate
+    check(idleDisk == 0, "a sleeping process reads 0 B/s (\(ProcessFormat.rate(idleDisk)))")
+    check(latest.filter { !$0.memoryIsExact }.allSatisfy { $0.diskRate == nil }, "no other user's process shows a disk figure, since none can be read")
     let idleCPU = latest.first(where: { $0.pid == Int(idle.processIdentifier) })?.cpu
     check(idleCPU != nil && idleCPU! < 1, "a sleeping process reads 0 (\(ProcessFormat.cpu(idleCPU)))")
 

@@ -32,8 +32,8 @@
   {
     "name": "CPU rate is a fraction, not a percent",
     "file": "Kit/processes/ProcessList.swift",
-    "old": "(interval * 1_000_000_000) * 100",
-    "new": "(interval * 1_000_000_000) * 1"
+    "old": "$0 / 1_000_000_000 * 100",
+    "new": "$0 / 1_000_000_000 * 1"
   },
   {
     "name": "counters of exited processes are kept",
@@ -136,5 +136,41 @@
     "file": "Kit/processes/ProcessList.swift",
     "old": " || entry.user.hasPrefix(\"_\")",
     "new": ""
+  },
+  {
+    "name": "disk rate is not divided by the time",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "return Double(now - before) / interval",
+    "new": "return Double(now - before)"
+  },
+  {
+    "name": "read and written counters swapped",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "Counters(cpuNanos: usage.cpuNanos, diskRead: usage.diskRead, diskWritten: usage.diskWritten)",
+    "new": "Counters(cpuNanos: usage.cpuNanos, diskRead: usage.diskWritten, diskWritten: usage.diskRead)"
+  },
+  {
+    "name": "half a disk reading shown as the whole",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "guard let read = self.diskReadRate, let write = self.diskWriteRate else { return nil }\n        return read + write",
+    "new": "return (self.diskReadRate ?? 0) + (self.diskWriteRate ?? 0)"
+  },
+  {
+    "name": "a counter that went down gives a rate",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "guard now >= before else { return nil }",
+    "new": "guard now >= before else { return 0 }"
+  },
+  {
+    "name": "disk rate in thousands, not the Memory column's units",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "let kb = value / 1024",
+    "new": "let kb = value / 1000"
+  },
+  {
+    "name": "Disk column sorts by CPU",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "case .disk: return ProcessTable.orderOptional(a.diskRate, b.diskRate)",
+    "new": "case .disk: return ProcessTable.orderOptional(a.cpu, b.cpu)"
   }
 ]

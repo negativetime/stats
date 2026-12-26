@@ -26,8 +26,11 @@ extension UserDefaults: ProcessFilterStore {
 }
 
 public final class ProcessesWindow: NSWindow, NSWindowDelegate {
-    private static let frameName = "com.langberg.Stats.Processes.WindowFrame"
-    private static let size = NSSize(width: 780, height: 540)
+    /// The saved size and place. The ".2" is the layout: a frame saved before the Disk column
+    /// was sized for one column fewer, so it is left behind rather than squeezing this one
+    /// (the first one, 780 points wide, was saved 2026-12-26). Bump it when columns change.
+    private static let frameName = "com.langberg.Stats.Processes.WindowFrame.2"
+    private static let size = NSSize(width: 870, height: 540)
 
     public var onClose: (() -> Void)?
     public let list: ProcessListViewController
@@ -52,9 +55,15 @@ public final class ProcessesWindow: NSWindow, NSWindowDelegate {
         self.minSize = NSSize(width: 640, height: 320)
         self.isReleasedWhenClosed = false
         self.delegate = self
-        self.setFrameAutosaveName(ProcessesWindow.frameName)
-        if !self.setFrameUsingName(ProcessesWindow.frameName) {
+        // With no store the window remembers nothing, its frame included: a test or a
+        // picture then always starts from the same window.
+        if store == nil {
             self.center()
+        } else {
+            self.setFrameAutosaveName(ProcessesWindow.frameName)
+            if !self.setFrameUsingName(ProcessesWindow.frameName) {
+                self.center()
+            }
         }
 
         self.monitor.onUpdate = { [weak self] entries in
@@ -157,6 +166,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         .user: "User",
         .cpu: "CPU %",
         .memory: "Memory",
+        .disk: "Disk",
         .threads: "Threads",
         .cpuTime: "CPU Time"
     ]
@@ -166,6 +176,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
         .user: (70, 112),
         .cpu: (56, 62),
         .memory: (72, 84),
+        .disk: (72, 84),
         .threads: (56, 62),
         .cpuTime: (72, 84)
     ]
@@ -187,7 +198,7 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
     // MARK: - view
 
     public override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 780, height: 540))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 870, height: 540))
 
         self.searchField.translatesAutoresizingMaskIntoConstraints = false
         self.searchField.placeholderString = NSLocalizedString("Name, user or PID", comment: "")
@@ -478,6 +489,16 @@ public final class ProcessListViewController: NSViewController, NSTableViewDataS
             cell.textField?.stringValue = ProcessFormat.memory(entry.memory, exact: entry.memoryIsExact)
             if entry.memory != nil && !entry.memoryIsExact {
                 cell.toolTip = NSLocalizedString("Rounded. macOS gives exact figures only for your own processes.", comment: "")
+            }
+        case .disk:
+            cell.textField?.stringValue = ProcessFormat.rate(entry.diskRate)
+            if let read = entry.diskReadRate, let write = entry.diskWriteRate {
+                cell.toolTip = String(
+                    format: NSLocalizedString("Read %@, written %@", comment: ""),
+                    ProcessFormat.rate(read), ProcessFormat.rate(write)
+                )
+            } else if entry.memory != nil && !entry.memoryIsExact {
+                cell.toolTip = NSLocalizedString("macOS gives disk figures only for your own processes.", comment: "")
             }
         case .threads:
             cell.textField?.stringValue = entry.threads.map { "\($0)" } ?? ProcessFormat.missing

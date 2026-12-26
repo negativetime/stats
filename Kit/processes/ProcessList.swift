@@ -232,11 +232,17 @@ public struct NativeProcess: Equatable {
         /// CPU time used since the process started, in nanoseconds.
         public let cpuNanos: UInt64
         public let threads: Int?
+        /// Bytes this process has had the disk read and write since it started. A write that
+        /// stays in memory and never reaches the disk is not counted (measured 2026-12-25).
+        public let diskRead: UInt64
+        public let diskWritten: UInt64
 
-        public init(footprint: UInt64, cpuNanos: UInt64, threads: Int?) {
+        public init(footprint: UInt64, cpuNanos: UInt64, threads: Int?, diskRead: UInt64 = 0, diskWritten: UInt64 = 0) {
             self.footprint = footprint
             self.cpuNanos = cpuNanos
             self.threads = threads
+            self.diskRead = diskRead
+            self.diskWritten = diskWritten
         }
     }
 
@@ -285,10 +291,20 @@ public struct ProcessEntry: Equatable {
     public let memoryIsExact: Bool
     public let threads: Int?
     public let cpuTime: Double?
+    /// Bytes a second since the last sample. nil until two samples exist, and for another
+    /// user's process: macOS gives disk figures for your own processes only, and top has none.
+    public let diskReadRate: Double?
+    public let diskWriteRate: Double?
+
+    /// Read and written together: what the Disk column shows. nil unless both are known.
+    public var diskRate: Double? {
+        guard let read = self.diskReadRate, let write = self.diskWriteRate else { return nil }
+        return read + write
+    }
 
     public var pid: Int { self.identity.pid }
 
-    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, name: String, path: String?, isApp: Bool, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?) {
+    public init(identity: ProcessIdentity, ppid: Int, uid: UInt32, user: String, name: String, path: String?, isApp: Bool, cpu: Double?, memory: UInt64?, memoryIsExact: Bool, threads: Int?, cpuTime: Double?, diskReadRate: Double? = nil, diskWriteRate: Double? = nil) {
         self.identity = identity
         self.ppid = ppid
         self.uid = uid
@@ -301,13 +317,21 @@ public struct ProcessEntry: Equatable {
         self.memoryIsExact = memoryIsExact
         self.threads = threads
         self.cpuTime = cpuTime
+        self.diskReadRate = diskReadRate
+        self.diskWriteRate = diskWriteRate
     }
 }
 
 /// Turns samples into rows. It keeps the previous CPU counter of every process so it can
 /// work out a rate, and drops the counter of any process that is gone.
 public struct ProcessMerger {
-    private var previous: [ProcessIdentity: UInt64] = [:]
+    private struct Counters {
+        let cpuNanos: UInt64
+        let diskRead: UInt64
+        let diskWritten: UInt64
+    }
+
+    private var previous: [ProcessIdentity: Counters] = [:]
     private var previousTime: Double?
 
     public init() {}
@@ -320,7 +344,7 @@ public struct ProcessMerger {
         var fromTop: [Int: TopSample] = [:]
         top?.samples.forEach { fromTop[$0.pid] = $0 }
 
-        var counters: [ProcessIdentity: UInt64] = [:]
+        var counters: [ProcessIdentity: Counters] = [:]
         var entries: [ProcessEntry] = []
         entries.reserveCapacity(processes.count)
 
@@ -330,12 +354,16 @@ public struct ProcessMerger {
             var exact = false
             var threads: Int?
             var cpuTime: Double?
+            var diskRead: Double?
+            var diskWrite: Double?
 
             if let usage = process.usage {
-                if let before = self.previous[process.identity], let interval, interval > 0, usage.cpuNanos >= before {
-                    cpu = Double(usage.cpuNanos - before) / (interval * 1_000_000_000) * 100
+                if let before = self.previous[process.identity], let interval, interval > 0 {
+                    cpu = ProcessMerger.rate(from: before.cpuNanos, to: usage.cpuNanos, over: interval).map { $0 / 1_000_000_000 * 100 }
+                    diskRead = ProcessMerger.rate(from: before.diskRead, to: usage.diskRead, over: interval)
+                    diskWrite = ProcessMerger.rate(from: before.diskWritten, to: usage.diskWritten, over: interval)
                 }
-                counters[process.identity] = usage.cpuNanos
+                counters[process.identity] = Counters(cpuNanos: usage.cpuNanos, diskRead: usage.diskRead, diskWritten: usage.diskWritten)
                 memory = usage.footprint
                 exact = true
                 threads = usage.threads
@@ -359,13 +387,22 @@ public struct ProcessMerger {
                 memory: memory,
                 memoryIsExact: exact,
                 threads: threads,
-                cpuTime: cpuTime
+                cpuTime: cpuTime,
+                diskReadRate: diskRead,
+                diskWriteRate: diskWrite
             ))
         }
 
         self.previous = counters
         self.previousTime = time
         return entries
+    }
+
+    /// Units a second between two readings of a counter that only goes up. nil when it went
+    /// down, which means the reading cannot be trusted.
+    private static func rate(from before: UInt64, to now: UInt64, over interval: Double) -> Double? {
+        guard now >= before else { return nil }
+        return Double(now - before) / interval
     }
 
     /// top's frame is a few seconds old, so its pid may now belong to another process. Both
@@ -398,7 +435,7 @@ public enum ProcessScope: String, CaseIterable {
 }
 
 public enum ProcessColumn: String, CaseIterable {
-    case name, pid, user, cpu, memory, threads, cpuTime
+    case name, pid, user, cpu, memory, disk, threads, cpuTime
 }
 
 public enum ProcessTable {
@@ -450,6 +487,7 @@ public enum ProcessTable {
         case .pid: return .ordered(ProcessTable.order(a.pid, b.pid))
         case .cpu: return ProcessTable.orderOptional(a.cpu, b.cpu)
         case .memory: return ProcessTable.orderOptional(a.memory, b.memory)
+        case .disk: return ProcessTable.orderOptional(a.diskRate, b.diskRate)
         case .threads: return ProcessTable.orderOptional(a.threads, b.threads)
         case .cpuTime: return ProcessTable.orderOptional(a.cpuTime, b.cpuTime)
         }
@@ -496,6 +534,17 @@ public enum ProcessFormat {
         if mb < 1 { return String(format: "%.0f KB", kb) }
         if gb < 1 { return String(format: "%.1f MB", mb) }
         return String(format: "%.2f GB", gb)
+    }
+
+    /// Bytes a second, in the same units as the Memory column.
+    public static func rate(_ bytesPerSecond: Double?) -> String {
+        guard let value = bytesPerSecond, value.isFinite, value >= 0 else { return ProcessFormat.missing }
+        let kb = value / 1024
+        let mb = kb / 1024
+        if value < 1024 { return String(format: "%.0f B/s", value) }
+        if mb < 1 { return String(format: "%.0f KB/s", kb) }
+        if mb < 1024 { return String(format: "%.1f MB/s", mb) }
+        return String(format: "%.2f GB/s", mb / 1024)
     }
 
     /// "1:23.45" under an hour, "29:31:41" from an hour up.
