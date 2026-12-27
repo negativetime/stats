@@ -324,7 +324,17 @@ open class Module {
         }
     }
     
+    /// Fork: whether a view of this module's details is open: its popup, its part of the
+    /// combined popup, or its page in Settings. A reader can skip work nothing else shows.
+    public var detailsVisible: Bool {
+        self.enabled && (self.popupVisible || self.portalVisible || self.settingsVisible)
+    }
+    
+    /// Fork: called whenever `detailsVisible` may have changed.
+    open func detailsVisibilityChanged(_ visible: Bool) {}
+    
     private func updateReaderVisibility() {
+        defer { self.detailsVisibilityChanged(self.detailsVisible) }
         self.readers.forEach { reader in
             let visible = self.readerHasVisibleConsumer(reader)
             if visible {

@@ -44,6 +44,9 @@ public class Sensors: Module {
         self.sensorsReader = SensorsReader { [weak self] value in
             self?.usageCallback(value)
         }
+        self.sensorsReader?.neededKeys = { [weak self] in
+            self?.neededSensorKeys()
+        }
         
         self.settingsView.setList(self.sensorsReader?.list.sensors)
         self.popupView.setup(self.sensorsReader?.list.sensors)
@@ -85,6 +88,44 @@ public class Sensors: Module {
         }
         
         self.setReaders([self.sensorsReader])
+    }
+    
+    /// Fork: the sensors something on screen needs while this module's details are closed, or
+    /// nil for all of them: the menu bar widgets' sensors, sensors with an alert, and the fans
+    /// for the fan icon. A widget this code does not know means all of them.
+    private func neededSensorKeys() -> Set<String>? {
+        guard !self.detailsVisible, let sensors = self.sensorsReader?.list.sensors else { return nil }
+        var keys = Set<String>()
+        for widget in self.menuBar.widgets where widget.isActive {
+            switch widget.item {
+            case is Mini:
+                keys.insert(self.selectedSensor)
+            case is StackWidget:
+                sensors.filter { $0.state }.forEach { keys.insert($0.key) }
+            case is BarChart:
+                sensors.filter { $0 is Fan && $0.state }.forEach { keys.insert($0.key) }
+            case is IconWidget:
+                sensors.filter { $0 is Fan && !$0.isComputed }.forEach { keys.insert($0.key) }
+            case is Label:
+                break
+            default:
+                return nil
+            }
+        }
+        sensors.filter { !$0.notificationThreshold.isEmpty }.forEach { keys.insert($0.key) }
+        return keys
+    }
+    
+    private var detailsWereVisible = false
+    
+    /// Fork: on opening a view of the details, read everything at once, so it does not show
+    /// values left from the last full read for up to one interval.
+    public override func detailsVisibilityChanged(_ visible: Bool) {
+        defer { self.detailsWereVisible = visible }
+        guard visible, !self.detailsWereVisible else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.sensorsReader?.read()
+        }
     }
     
     public override func willTerminate() {

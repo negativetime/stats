@@ -26,6 +26,31 @@ internal class SensorsReader: Reader<Sensors_List> {
     }
     private var unknownSensorsState: Bool
     
+    /// Fork: the sensors something on screen needs right now, or nil for all of them. Set by
+    /// the module, asked on every read. With the details closed only the menu bar's sensors,
+    /// alerts and fans need reading: a full read is about 100 SMC values plus a sample of the
+    /// 364-channel power report, 9 ms every 3 s (measured 2026-12-27).
+    internal var neededKeys: (() -> Set<String>?)? = nil
+    
+    internal enum ReadPlan: Equatable {
+        case everything
+        case only(Set<String>)
+    }
+    
+    /// A computed sensor (averages, power, the fastest fan, the energy total) depends on others,
+    /// so it means a full read; so does a key the list does not know.
+    internal static func plan(needed: Set<String>?, sensors: [Sensor_p]) -> ReadPlan {
+        guard let needed else { return .everything }
+        var byKey: [String: Sensor_p] = [:]
+        for sensor in sensors where byKey[sensor.key] == nil {
+            byKey[sensor.key] = sensor
+        }
+        for key in needed {
+            guard let sensor = byKey[key], !sensor.isComputed, sensor.group != .hid else { return .everything }
+        }
+        return .only(needed)
+    }
+    
     private var channels: CFMutableDictionary? = nil
     private var subscription: IOReportSubscriptionRef? = nil
     private var powers: (CPU: Double, GPU: Double, ANE: Double, RAM: Double, PCI: Double) = (0.0, 0.0, 0.0, 0.0, 0.0)
@@ -159,6 +184,10 @@ internal class SensorsReader: Reader<Sensors_List> {
     }
     
     public override func read() {
+        if case .only(let keys) = SensorsReader.plan(needed: self.neededKeys?(), sensors: self.list.sensors) {
+            self.readOnly(keys)
+            return
+        }
         var sensors = self.list.sensors
         
         for i in sensors.indices {
@@ -275,6 +304,52 @@ internal class SensorsReader: Reader<Sensors_List> {
         }
         
         let updated = Dictionary(sensors.map{ ($0.key, $0) }, uniquingKeysWith: { (first, _) in first })
+        self.list.update { current in
+            var list = current
+            for i in list.indices {
+                if let sensor = updated[list[i].key] {
+                    list[i] = sensor
+                }
+            }
+            return list
+        }
+        
+        self.callback(self.list)
+    }
+    
+    /// Fork: reads only these SMC sensors, plus PSTR, whose power the energy total adds up on
+    /// every read so the total keeps counting while the details are closed.
+    private func readOnly(_ keys: Set<String>) {
+        var sensors = self.list.sensors
+        let wanted = keys.union(["PSTR"])
+        for i in sensors.indices where wanted.contains(sensors[i].key) && sensors[i].group != .hid && !sensors[i].isComputed {
+            var newValue = SMC.shared.getValue(sensors[i].key) ?? 0
+            if sensors[i].type == .temperature && sensors[i].group == .CPU &&
+                (newValue < 10 || newValue > 120) { // fix for m2 broken sensors
+                newValue = sensors[i].value
+            }
+            sensors[i].value = newValue
+        }
+        
+        var touched = wanted
+        if let PSTRSensor = sensors.first(where: { $0.key == "PSTR"}), PSTRSensor.value > 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            let sinceLastRead = now - self.lastRead
+            let sinceFirstRead = now - self.firstRead
+            
+            if let totalIdx = sensors.firstIndex(where: {$0.key == "Total System Consumption"}), sinceLastRead > 0 {
+                sensors[totalIdx].value += PSTRSensor.value * sinceLastRead / 3600
+                touched.insert("Total System Consumption")
+                if let avgIdx = sensors.firstIndex(where: {$0.key == "Average System Total"}), sinceFirstRead > 0 {
+                    sensors[avgIdx].value = sensors[totalIdx].value * 3600 / sinceFirstRead
+                    touched.insert("Average System Total")
+                }
+            }
+            
+            self.lastRead = now
+        }
+        
+        let updated = Dictionary(sensors.filter { touched.contains($0.key) }.map { ($0.key, $0) }, uniquingKeysWith: { (first, _) in first })
         self.list.update { current in
             var list = current
             for i in list.indices {
