@@ -791,6 +791,104 @@ public enum ProcessTable {
     }
 }
 
+// MARK: - history
+
+/// The last few CPU readings of every process, for the sparklines. Kept by identity, so a new
+/// process on a reused pid starts empty, and dropped for a process that is gone, so the store
+/// cannot grow with every short-lived process the Mac has run.
+public struct ProcessHistory {
+    public let capacity: Int
+    private var readings: [ProcessIdentity: [Double?]] = [:]
+
+    public init(capacity: Int = 30) {
+        self.capacity = max(1, capacity)
+    }
+
+    /// How many processes have a history.
+    public var count: Int { self.readings.count }
+
+    /// Adds one sample. A process not in it is forgotten.
+    public mutating func record(_ entries: [ProcessEntry]) {
+        var next: [ProcessIdentity: [Double?]] = [:]
+        next.reserveCapacity(entries.count)
+        for entry in entries {
+            var list = self.readings[entry.identity] ?? []
+            list.append(entry.cpu)
+            if list.count > self.capacity {
+                list.removeFirst(list.count - self.capacity)
+            }
+            next[entry.identity] = list
+        }
+        self.readings = next
+    }
+
+    /// Oldest first. nil for a reading that was not known: a gap, not zero.
+    public func cpu(for identity: ProcessIdentity) -> [Double?] {
+        return self.readings[identity] ?? []
+    }
+
+    /// The members' readings added up, lined up at the newest: a member that started late adds
+    /// only to the recent end. nil where no member's reading was known.
+    public func cpu(forGroup members: [ProcessEntry]) -> [Double?] {
+        let lists = members.map { self.cpu(for: $0.identity) }
+        let length = lists.map { $0.count }.max() ?? 0
+        return (0..<length).map { index in
+            var total: Double?
+            for list in lists {
+                let position = index - (length - list.count)
+                if position >= 0, let value = list[position] {
+                    total = (total ?? 0) + value
+                }
+            }
+            return total
+        }
+    }
+}
+
+/// The geometry of a sparkline, kept apart from drawing so it can be tested.
+public enum Sparkline {
+    public struct Point: Equatable {
+        public let x: Double
+        public let y: Double
+    }
+
+    /// The top of the scale: one core (100%) or the highest reading, whichever is larger, so a
+    /// quiet process draws near the floor and a busy one keeps its shape instead of clipping.
+    public static func ceiling(_ values: [Double?]) -> Double {
+        return max(100, values.compactMap { $0 }.max() ?? 0)
+    }
+
+    /// Lines to draw, x and y from 0 to 1: the newest reading at the right edge, a short history
+    /// starting part way across, and a gap wherever a reading was not known.
+    public static func lines(_ values: [Double?], capacity: Int) -> [[Point]] {
+        guard capacity > 1, !values.isEmpty else { return [] }
+        let top = Sparkline.ceiling(values)
+        let offset = capacity - values.count
+        var lines: [[Point]] = []
+        var current: [Point] = []
+        for (index, value) in values.enumerated() {
+            guard let value else {
+                if !current.isEmpty { lines.append(current) }
+                current = []
+                continue
+            }
+            let x = Double(index + offset) / Double(capacity - 1)
+            current.append(Point(x: x, y: min(1, max(0, value / top))))
+        }
+        if !current.isEmpty { lines.append(current) }
+        return lines
+    }
+
+    /// For the tooltip.
+    public static func summary(_ values: [Double?]) -> String {
+        let known = values.compactMap { $0 }
+        guard let peak = known.max(), let now = values.last(where: { $0 != nil }) ?? nil else {
+            return "no readings yet"
+        }
+        return String(format: "now %.1f%%, peak %.1f%% over the last minute", now, peak)
+    }
+}
+
 public enum ProcessFormat {
     public static let missing = "–"
 

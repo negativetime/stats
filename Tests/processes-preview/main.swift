@@ -81,6 +81,9 @@ func sample(seconds: TimeInterval) {
     // One child that spins a full core and one that sleeps: the list must say 100 and 0.
     let busy = spawn("/usr/bin/yes", [])
     let idle = spawn("/bin/sleep", ["600"])
+    // Lives a few seconds: its history must go when it does.
+    let brief = spawn("/bin/sleep", ["3"])
+    var history = ProcessHistory(capacity: 30)
     // A child that writes 8 MB, flushes it to the disk, and rests 0.1 s: about 75 MB/s,
     // measured 2026-12-25. It rewrites one file in the temporary folder, removed at the end.
     let blob = NSTemporaryDirectory() + "processes-preview-\(getpid()).bin"
@@ -141,6 +144,7 @@ func sample(seconds: TimeInterval) {
     monitor.onUpdate = { entries in
         updates += 1
         latest = entries
+        history.record(entries)
         let elapsed = Date().timeIntervalSince(started)
         if firstUpdate == nil { firstUpdate = elapsed }
         let exact = entries.filter { $0.memoryIsExact }.count
@@ -243,6 +247,19 @@ func sample(seconds: TimeInterval) {
     check(idleNet == 0, "a process with no sockets reads 0 B/s (\(ProcessFormat.rate(idleNet)))")
     let othersWithNet = latest.filter { $0.uid != UInt32(getuid()) && ($0.networkRate ?? 0) > 0 }
     check(!othersWithNet.isEmpty, "other users' processes get network figures (\(othersWithNet.count) with traffic, e.g. \(othersWithNet.first.map { "\($0.name) \($0.user)" } ?? "none"))")
+    // The Last minute column's data, on the real list.
+    if let busyEntry = latest.first(where: { $0.pid == Int(busy.processIdentifier) }), let idleEntry = latest.first(where: { $0.pid == Int(idle.processIdentifier) }) {
+        let busyLine = history.cpu(for: busyEntry.identity).compactMap { $0 }
+        let idleLine = history.cpu(for: idleEntry.identity).compactMap { $0 }
+        let recent = busyLine.suffix(4)
+        let recentMean = recent.isEmpty ? -1 : recent.reduce(0, +) / Double(recent.count)
+        check(busyLine.count >= 4 && abs(recentMean - mean) <= max(6, mean * 0.25), String(format: "the spinning child's history follows its CPU (%d readings, recent mean %.1f%%, column mean %.1f%%)", busyLine.count, recentMean, mean))
+        check(!idleLine.isEmpty && idleLine.allSatisfy { $0 < 1 }, "the sleeping child's history is a flat line near 0 (\(idleLine.count) readings)")
+    } else {
+        check(false, "the spinning and sleeping children are in the list")
+    }
+    check(!brief.isRunning && !latest.contains { $0.pid == Int(brief.processIdentifier) }, "the short-lived child has exited and left the list")
+    check(history.count == latest.count, "the history holds exactly the processes now running, so the exited child's is gone (\(history.count) of \(latest.count))")
     let idleCPU = latest.first(where: { $0.pid == Int(idle.processIdentifier) })?.cpu
     check(idleCPU != nil && idleCPU! < 1, "a sleeping process reads 0 (\(ProcessFormat.cpu(idleCPU)))")
 
@@ -497,17 +514,20 @@ func render(folder: String, wait: TimeInterval) {
     // Real rows. Wait for top's figures too, so the picture shows both kinds of row.
     let sampler = ProcessMonitor()
     var latest: [ProcessEntry] = []
-    sampler.onUpdate = { latest = $0 }
+    var frames: [[ProcessEntry]] = []
+    sampler.onUpdate = { latest = $0; frames.append($0) }
     sampler.start()
     spin(wait, until: { latest.contains { $0.memory != nil && !$0.memoryIsExact } && latest.contains { $0.cpu != nil } })
-    spin(2.2)
+    // Twenty seconds more, so the Last minute column has some history to draw.
+    spin(20)
     sampler.stop()
+    print("replaying \(frames.count) samples into the window")
     check(latest.count > 50, "sampled \(latest.count) processes")
 
     // The window is never put on screen: its own monitor is never started.
     let window = ProcessesWindow(monitor: ProcessMonitor(), store: nil)
     window.appearance = NSAppearance(named: .aqua)
-    window.list.show(latest)
+    frames.forEach { window.list.show($0) }
     write(window, directory.appendingPathComponent("processes-light.png"))
 
     if let busiest = ProcessTable.arrange(latest, search: "", by: .cpu, ascending: false).dropFirst(2).first {

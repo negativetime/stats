@@ -322,5 +322,53 @@
     "file": "Kit/processes/ProcessList.swift",
     "old": "networkIn = ProcessMerger.rate(from: before?.networkIn, to: row.bytesIn, over: interval)",
     "new": "networkIn = ProcessMerger.rate(from: before?.networkIn ?? 0, to: row.bytesIn, over: interval)"
+  },
+  {
+    "name": "history is never trimmed",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "            if list.count > self.capacity {",
+    "new": "            if false {"
+  },
+  {
+    "name": "a process that is gone keeps its history",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "        self.readings = next",
+    "new": "        self.readings.merge(next) { _, new in new }"
+  },
+  {
+    "name": "an unknown reading counts as zero",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "            list.append(entry.cpu)",
+    "new": "            list.append(entry.cpu ?? 0)"
+  },
+  {
+    "name": "a group is lined up at the oldest reading",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "                let position = index - (length - list.count)",
+    "new": "                let position = index"
+  },
+  {
+    "name": "a group fills its gaps with zero",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "            var total: Double?\n            for list in lists {",
+    "new": "            var total: Double? = 0\n            for list in lists {"
+  },
+  {
+    "name": "the sparkline scale has no floor",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "        return max(100, values.compactMap { $0 }.max() ?? 0)",
+    "new": "        return values.compactMap { $0 }.max() ?? 1"
+  },
+  {
+    "name": "a short history is stretched across the cell",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "        let offset = capacity - values.count",
+    "new": "        let offset = 0"
+  },
+  {
+    "name": "a gap is drawn through as zero",
+    "file": "Kit/processes/ProcessList.swift",
+    "old": "            guard let value else {\n                if !current.isEmpty { lines.append(current) }\n                current = []\n                continue\n            }",
+    "new": "            let value = value ?? 0"
   }
 ]

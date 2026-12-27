@@ -64,10 +64,10 @@ public func quitStatsAfterAsking() -> Bool {
 
 public final class ProcessesWindow: NSWindow, NSWindowDelegate {
     /// The saved size and place. The number is the layout: a frame saved for fewer columns is
-    /// left behind rather than squeezing these (".2" was before the Network column, the first
-    /// one before Disk, 780 points wide, saved 2026-12-26). Bump it when columns change.
-    private static let frameName = "com.langberg.Stats.Processes.WindowFrame.3"
-    private static let size = NSSize(width: 960, height: 540)
+    /// left behind rather than squeezing these (".3" was before the Last minute column, ".2"
+    /// before Network, the first before Disk, 780 points wide). Bump it when columns change.
+    private static let frameName = "com.langberg.Stats.Processes.WindowFrame.4"
+    private static let size = NSSize(width: 1040, height: 540)
 
     public var onClose: (() -> Void)?
     public let list: ProcessListViewController
@@ -189,6 +189,12 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
     public private(set) var grouped: Bool = true
     /// The pids of the top-level rows on show, in order; a group gives its app's pid.
     public var visiblePIDs: [Int] { self.roots.map { $0.value.pid } }
+    /// The CPU readings the Last minute column draws for a process, oldest first.
+    public func historyValues(pid: Int) -> [Double?] {
+        guard let entry = self.all.first(where: { $0.pid == pid }) else { return [] }
+        return self.history.cpu(for: entry.identity)
+    }
+
     /// How many processes the rows stand for, the ones inside groups included.
     public private(set) var shownProcessCount: Int = 0
     /// The groups on show, by their app's pid, with the pids grouped under each.
@@ -233,6 +239,11 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
     private let icons = NSCache<NSString, NSImage>()
     private var fittedColumns = false
 
+    /// CPU readings per process for the Last minute column: 30 samples, one every 2 s.
+    private static let historyLength = 30
+    private static let historyColumn = NSUserInterfaceItemIdentifier("history")
+    private var history = ProcessHistory(capacity: ProcessListViewController.historyLength)
+
     private static let titles: [ProcessColumn: String] = [
         .name: "Process",
         .pid: "PID",
@@ -274,7 +285,7 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
     // MARK: - view
 
     public override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1040, height: 540))
 
         self.searchField.translatesAutoresizingMaskIntoConstraints = false
         self.searchField.placeholderString = NSLocalizedString("Name, user or PID", comment: "")
@@ -314,6 +325,15 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
             self.outlineView.addTableColumn(tableColumn)
             if column == .name {
                 self.outlineView.outlineTableColumn = tableColumn
+            }
+            if column == .cpu {
+                // Not sortable: it is a picture of the CPU column over time.
+                let sparkline = NSTableColumn(identifier: ProcessListViewController.historyColumn)
+                sparkline.title = NSLocalizedString("Last minute", comment: "")
+                sparkline.headerToolTip = NSLocalizedString("CPU over the last minute, newest on the right", comment: "")
+                sparkline.minWidth = 60
+                sparkline.width = 76
+                self.outlineView.addTableColumn(sparkline)
             }
         }
         self.outlineView.dataSource = self
@@ -438,6 +458,7 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
     /// highlighted process stays highlighted wherever the sort moves it.
     public func show(_ entries: [ProcessEntry]) {
         _ = self.view    // loads it; loadViewIfNeeded() needs macOS 14
+        self.history.record(entries)
         self.all = entries
         self.loaded = true
         self.lastUpdate = ProcessInfo.processInfo.systemUptime
@@ -446,6 +467,7 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
 
     public func clear() {
         _ = self.view
+        self.history = ProcessHistory(capacity: ProcessListViewController.historyLength)
         self.all = []
         self.loaded = false
         self.lastUpdate = nil
@@ -631,6 +653,17 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
     }
 
     public func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        if tableColumn?.identifier == ProcessListViewController.historyColumn, let node = item as? ProcessOutlineNode {
+            let cell = (outlineView.makeView(withIdentifier: ProcessListViewController.historyColumn, owner: self) as? SparklineCellView)
+                ?? SparklineCellView(identifier: ProcessListViewController.historyColumn)
+            let values: [Double?]
+            switch node.value {
+            case .process(let entry): values = self.history.cpu(for: entry.identity)
+            case .group(let group): values = self.history.cpu(forGroup: group.members)
+            }
+            cell.show(values, capacity: ProcessListViewController.historyLength)
+            return cell
+        }
         guard let tableColumn, let column = ProcessColumn(rawValue: tableColumn.identifier.rawValue), let node = item as? ProcessOutlineNode else {
             return nil
         }
@@ -882,5 +915,91 @@ public final class ProcessListViewController: NSViewController, NSOutlineViewDat
         alert.informativeText = detail
         alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
         alert.beginSheetModal(for: window, completionHandler: nil)
+    }
+}
+
+/// A cell holding a sparkline. It follows the row's selection, so the line stays visible on
+/// the blue of a selected row.
+final class SparklineCellView: NSTableCellView {
+    private let sparkline = SparklineView()
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        self.sparkline.translatesAutoresizingMaskIntoConstraints = false
+        self.addSubview(self.sparkline)
+        NSLayoutConstraint.activate([
+            self.sparkline.leadingAnchor.constraint(equalTo: self.leadingAnchor, constant: 3),
+            self.sparkline.trailingAnchor.constraint(equalTo: self.trailingAnchor, constant: -3),
+            self.sparkline.topAnchor.constraint(equalTo: self.topAnchor, constant: 4),
+            self.sparkline.bottomAnchor.constraint(equalTo: self.bottomAnchor, constant: -4)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { self.sparkline.emphasized = self.backgroundStyle == .emphasized }
+    }
+
+    func show(_ values: [Double?], capacity: Int) {
+        self.sparkline.capacity = capacity
+        self.sparkline.values = values
+        let summary = Sparkline.summary(values)
+        self.toolTip = NSLocalizedString("CPU: ", comment: "") + summary
+        self.setAccessibilityElement(true)
+        self.setAccessibilityRole(.image)
+        self.setAccessibilityLabel(NSLocalizedString("CPU over the last minute", comment: ""))
+        self.setAccessibilityValue(summary)
+    }
+}
+
+final class SparklineView: NSView {
+    var values: [Double?] = [] { didSet { self.needsDisplay = true } }
+    var capacity = 30
+    var emphasized = false { didSet { self.needsDisplay = true } }
+
+    override var isFlipped: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let width = self.bounds.width
+        let height = self.bounds.height
+        guard width > 2, height > 2 else { return }
+        let color = self.emphasized ? NSColor.white : NSColor.controlAccentColor
+
+        // The floor, so an idle process reads as a flat line rather than nothing.
+        let floor = NSBezierPath()
+        floor.move(to: NSPoint(x: 0, y: 0.5))
+        floor.line(to: NSPoint(x: width, y: 0.5))
+        (self.emphasized ? NSColor.white.withAlphaComponent(0.35) : NSColor.separatorColor).setStroke()
+        floor.lineWidth = 1
+        floor.stroke()
+
+        for line in Sparkline.lines(self.values, capacity: self.capacity) {
+            let points = line.map { NSPoint(x: CGFloat($0.x) * (width - 1) + 0.5, y: CGFloat($0.y) * (height - 1.5) + 0.75) }
+            guard let first = points.first, let last = points.last else { continue }
+            if points.count == 1 {
+                color.setFill()
+                NSBezierPath(ovalIn: NSRect(x: first.x - 1, y: first.y - 1, width: 2, height: 2)).fill()
+                continue
+            }
+            let area = NSBezierPath()
+            area.move(to: NSPoint(x: first.x, y: 0))
+            points.forEach { area.line(to: $0) }
+            area.line(to: NSPoint(x: last.x, y: 0))
+            area.close()
+            color.withAlphaComponent(self.emphasized ? 0.3 : 0.18).setFill()
+            area.fill()
+
+            let stroke = NSBezierPath()
+            stroke.move(to: first)
+            points.dropFirst().forEach { stroke.line(to: $0) }
+            stroke.lineWidth = 1.2
+            stroke.lineJoinStyle = .round
+            color.setStroke()
+            stroke.stroke()
+        }
     }
 }

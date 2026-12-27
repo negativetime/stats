@@ -552,6 +552,96 @@ final class NettopParserTests: StopAtFirstFailure {
     }
 }
 
+private func at(_ pid: Int, start: Int64 = 1, cpu: Double?) -> ProcessEntry {
+    return ProcessEntry(identity: ProcessIdentity(pid: pid, startMicros: start), ppid: 1, uid: 501, user: "josh", name: "p\(pid)", path: nil, isApp: false, cpu: cpu, memory: nil, memoryIsExact: true, threads: nil, cpuTime: nil)
+}
+
+final class ProcessHistoryTests: StopAtFirstFailure {
+    func testHistoryKeepsTheLastReadings() {
+        var history = ProcessHistory(capacity: 3)
+        for value in [1.0, 2, 3, 4, 5] { history.record([at(10, cpu: value)]) }
+        XCTAssertEqual(history.cpu(for: ProcessIdentity(pid: 10, startMicros: 1)), [3, 4, 5])
+    }
+
+    func testANewProcessOnAnOldPidStartsEmpty() {
+        var history = ProcessHistory(capacity: 5)
+        history.record([at(10, start: 1, cpu: 50)])
+        history.record([at(10, start: 2, cpu: 7)])
+        XCTAssertEqual(history.cpu(for: ProcessIdentity(pid: 10, startMicros: 2)), [7])
+        XCTAssertEqual(history.cpu(for: ProcessIdentity(pid: 10, startMicros: 1)), [])
+    }
+
+    func testAProcessThatIsGoneIsForgotten() {
+        // Otherwise every short-lived process the Mac ever ran would stay in memory.
+        var history = ProcessHistory(capacity: 5)
+        history.record([at(10, cpu: 1), at(11, cpu: 2)])
+        history.record([at(11, cpu: 3)])
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history.cpu(for: ProcessIdentity(pid: 10, startMicros: 1)), [])
+    }
+
+    func testAnUnknownReadingIsAGapNotZero() {
+        var history = ProcessHistory(capacity: 5)
+        for value in [5.0, nil, 7] { history.record([at(10, cpu: value)]) }
+        XCTAssertEqual(history.cpu(for: ProcessIdentity(pid: 10, startMicros: 1)), [5, nil, 7])
+    }
+
+    func testAGroupAddsItsMembersAlignedAtTheNewestReading() {
+        var history = ProcessHistory(capacity: 5)
+        history.record([at(10, cpu: 1)])
+        history.record([at(10, cpu: 2)])
+        history.record([at(10, cpu: 3), at(11, cpu: 10)])   // 11 started late
+        XCTAssertEqual(history.cpu(forGroup: [at(10, cpu: 3), at(11, cpu: 10)]), [1, 2, 13])
+    }
+
+    func testAGroupHasAGapOnlyWhereNoMemberIsKnown() {
+        var history = ProcessHistory(capacity: 5)
+        history.record([at(10, cpu: nil), at(11, cpu: nil)])
+        history.record([at(10, cpu: nil), at(11, cpu: 4)])
+        XCTAssertEqual(history.cpu(forGroup: [at(10, cpu: nil), at(11, cpu: 4)]), [nil, 4])
+    }
+}
+
+final class SparklineTests: StopAtFirstFailure {
+    func testTheScaleIsOneCoreAtLeast() {
+        XCTAssertEqual(Sparkline.ceiling([0.5, 2, nil]), 100, "a quiet process draws near the floor, not as a full-height wiggle")
+        XCTAssertEqual(Sparkline.ceiling([]), 100)
+    }
+
+    func testABusyProcessKeepsItsShape() {
+        XCTAssertEqual(Sparkline.ceiling([300, 650, 400]), 650, "600% is not clipped to the top")
+    }
+
+    func testTheNewestReadingIsAtTheRightEdge() throws {
+        let lines = Sparkline.lines([10, 20, 30], capacity: 3)
+        let points = try XCTUnwrap(lines.first)
+        XCTAssertEqual(points.map { $0.x }, [0, 0.5, 1])
+        XCTAssertEqual(points.last?.y ?? -1, 0.3, accuracy: 0.0001)
+    }
+
+    func testAShortHistoryStartsPartWay() throws {
+        let points = try XCTUnwrap(Sparkline.lines([50, 50], capacity: 5).first)
+        XCTAssertEqual(points.map { $0.x }, [0.75, 1], "two readings fill the last quarter of the width, not all of it")
+    }
+
+    func testAGapBreaksTheLine() {
+        let lines = Sparkline.lines([10, nil, 30, 40], capacity: 4)
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(lines.map { $0.count }, [1, 2])
+    }
+
+    func testHeightsStayInsideTheCell() {
+        let points = Sparkline.lines([650, 100, 0], capacity: 3).flatMap { $0 }
+        XCTAssertTrue(points.allSatisfy { $0.y >= 0 && $0.y <= 1 })
+        XCTAssertEqual(points.first?.y, 1)
+    }
+
+    func testTheTooltipSaysNowAndPeak() {
+        XCTAssertEqual(Sparkline.summary([10, nil, 45, 12.3]), "now 12.3%, peak 45.0% over the last minute")
+        XCTAssertEqual(Sparkline.summary([nil, nil]), "no readings yet")
+    }
+}
+
 final class ProcessScopeTests: StopAtFirstFailure {
     private let me: UInt32 = 501
     private let nobody: UInt32 = 4_294_967_294
