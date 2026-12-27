@@ -836,7 +836,9 @@ public struct ProcessHistory {
             var total: Double?
             for list in lists {
                 let position = index - (length - list.count)
-                if position >= 0, let value = list[position] {
+                // Both bounds, so a slip in the alignment above reads nothing rather than past the
+                // end: the first mutant run crashed the whole suite there instead of failing a test.
+                if position >= 0, position < list.count, let value = list[position] {
                     total = (total ?? 0) + value
                 }
             }
