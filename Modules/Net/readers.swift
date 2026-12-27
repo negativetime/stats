@@ -1064,8 +1064,14 @@ internal class ConnectivityReader: Reader<Network_Connectivity> {
         public var destinationAddress: (UInt8, UInt8, UInt8, UInt8)
     }
     
+    /// Fork: seconds between checks when none is chosen in settings. Upstream checked every
+    /// second, a web request to captive.apple.com each time: 870 bytes a second and 1.6 ms of
+    /// CPU (measured 2026-12-27). The cost is that a lost connection can take up to 10 s to show.
+    /// One value for the reader and the settings screen, so they cannot disagree.
+    static let defaultIntervalSeconds = 10
+    
     override func setup() {
-        self.setInterval(Store.shared.int(key: "Network_updateICMPInterval", defaultValue: 1))
+        self.setInterval(Store.shared.int(key: "Network_updateICMPInterval", defaultValue: ConnectivityReader.defaultIntervalSeconds))
     }
     
     deinit {
